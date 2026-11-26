@@ -1,0 +1,12 @@
+services:
+  bot:
+    build: .
+    init: true
+    restart: "on-failure:5"
+    env_file: .env
+    volumes:
+      - doggin-data:/app/data
+    stop_grace_period: 45s
+
+volumes:
+  doggin-data:

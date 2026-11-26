@@ -1,0 +1,150 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import type { Config, SoundMode } from './config.js';
+
+const exec = promisify(execFile);
+const size = 512;
+const formats = 'png_pipe,apng,jpeg_pipe,webp_pipe,gif,mov,matroska,webm';
+const safeInput = ['-protocol_whitelist', 'file,pipe', '-format_whitelist', formats, '-max_alloc', '268435456'];
+const fit = 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1';
+
+export class MediaError extends Error {}
+
+export type Result =
+  | { kind: 'sticker'; webp: Buffer; animated: boolean }
+  | { kind: 'soundSticker'; webp: Buffer; opus: Buffer; durationMs: number }
+  | { kind: 'soundVideo'; video: Buffer };
+
+type Tools = Pick<Config, 'ffmpeg' | 'ffprobe' | 'maxInputBytes' | 'maxSeconds'>;
+type Conversion = { mode: 'sticker' | SoundMode; signal?: AbortSignal };
+type Probe = {
+  format?: { format_name?: string };
+  streams?: Array<{ codec_type: string; width?: number; height?: number; disposition?: { attached_pic?: number } }>;
+};
+
+export async function checkMediaTools(config: Tools) {
+  const options = { timeout: 8_000, maxBuffer: 256 * 1024 };
+  const [{ stdout }] = await Promise.all([
+    exec(config.ffmpeg, ['-hide_banner', '-encoders'], options),
+    exec(config.ffprobe, ['-version'], options),
+  ]);
+  for (const codec of ['libwebp', 'libwebp_anim', 'libopus', 'libx264', 'aac']) {
+    if (!new RegExp('\\b' + codec + '\\b').test(stdout)) throw new Error('O FFmpeg precisa do encoder ' + codec + '.');
+  }
+}
+
+async function probe(input: string, config: Tools, signal: AbortSignal) {
+  let info: Probe;
+  try {
+    const { stdout } = await exec(config.ffprobe, [
+      '-v', 'error', ...safeInput, '-show_streams', '-show_format', '-of', 'json', input,
+    ], { signal, timeout: 8_000, maxBuffer: 256 * 1024 });
+    info = JSON.parse(stdout) as Probe;
+  } catch {
+    signal.throwIfAborted();
+    throw new MediaError('Não consegui abrir a mídia. Envie uma foto, GIF ou vídeo MP4.');
+  }
+  const picture = info.streams?.find(stream => stream.codec_type === 'video' && !stream.disposition?.attached_pic);
+  const pixels = (picture?.width ?? 0) * (picture?.height ?? 0);
+  if (pixels < 1 || pixels > 4096 * 4096) {
+    throw new MediaError('Envie uma imagem ou vídeo com até 16 megapixels por quadro.');
+  }
+  const staticImage = ['png_pipe', 'jpeg_pipe', 'webp_pipe'].includes(info.format?.format_name ?? '');
+  return { staticImage, audio: info.streams?.some(stream => stream.codec_type === 'audio') ?? false };
+}
+
+/** Soma a duração dos quadros no WebP gerado para sincronizar o áudio. */
+export function webpDuration(file: Buffer): number {
+  if (file.toString('ascii', 0, 4) !== 'RIFF' || file.toString('ascii', 8, 12) !== 'WEBP') return 0;
+  let duration = 0;
+  for (let position = 12; position + 8 <= file.length;) {
+    const tag = file.toString('ascii', position, position + 4);
+    const length = file.readUInt32LE(position + 4);
+    const data = position + 8;
+    if (data + length > file.length) throw new Error('WebP de saída incompleto.');
+    if (tag === 'ANMF' && length >= 16) duration += file.readUIntLE(data + 12, 3);
+    position = data + length + (length % 2);
+  }
+  return duration;
+}
+
+export async function convertMedia(input: Buffer, request: Conversion, config: Tools): Promise<Result> {
+  if (!input.length) throw new MediaError('A mídia está vazia.');
+  if (input.length > config.maxInputBytes) throw new MediaError('O arquivo excede o limite de tamanho do Doggin.');
+  const clock = AbortSignal.timeout(55_000);
+  const signal = request.signal ? AbortSignal.any([request.signal, clock]) : clock;
+  const temp = await mkdtemp(join(tmpdir(), 'doggin-'));
+  try {
+    const source = join(temp, 'input');
+    await writeFile(source, input, { mode: 0o600, signal });
+    const { staticImage, audio } = await probe(source, config, signal);
+    const seconds = request.mode === 'sticker' ? config.maxSeconds : Math.min(config.maxSeconds, 5);
+    const run = async (args: string[]) => {
+      try {
+        await exec(config.ffmpeg, [
+          '-v', 'error', '-nostdin', '-y', '-filter_threads', '1', ...safeInput, '-threads', '2',
+          '-i', source, '-map_metadata', '-1', '-map_chapters', '-1', ...args,
+        ], { signal, maxBuffer: 256 * 1024 });
+      } catch {
+        signal.throwIfAborted();
+        throw new MediaError('O Doggin não conseguiu converter essa mídia.');
+      }
+    };
+
+    if (request.mode !== 'sticker' && (staticImage || !audio)) {
+      throw new MediaError('Esse arquivo não tem uma faixa de áudio. Envie um vídeo com som.');
+    }
+    if (request.mode === 'video') {
+      const path = join(temp, 'reaction.mp4');
+      await run([
+        '-map', '0:V:0', '-map', '0:a:0', '-sn', '-dn', '-t', String(seconds),
+        '-vf', 'fps=24,' + fit, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '2',
+        '-preset', 'veryfast', '-crf', '25', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', path,
+      ]);
+      return { kind: 'soundVideo', video: await readFile(path, { signal }) };
+    }
+
+    const path = join(temp, 'sticker.webp');
+    if (staticImage) {
+      for (const quality of [85, 65, 45, 25, 10]) {
+        await run([
+          '-map', '0:V:0', '-an', '-sn', '-dn', '-vf', fit, '-frames:v', '1',
+          '-c:v', 'libwebp', '-compression_level', '4', '-quality', String(quality), path,
+        ]);
+        const webp = await readFile(path, { signal });
+        if (webp.length <= 100_000) return { kind: 'sticker', webp, animated: false };
+      }
+      throw new MediaError('A foto ficou grande demais para uma figurinha. Tente uma imagem mais simples.');
+    }
+
+    for (const [fps, quality] of [[15, 78], [12, 64], [10, 50], [8, 36], [6, 22], [5, 12]]) {
+      await run([
+        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds), '-vf', 'fps=' + fps + ',' + fit,
+        '-c:v', 'libwebp_anim', '-compression_level', '4', '-quality', String(quality), '-loop', '0', path,
+      ]);
+      const webp = await readFile(path, { signal });
+      if (webp.length > 500_000) continue;
+      const durationMs = webpDuration(webp);
+      if (request.mode === 'sticker' && (durationMs > 0 || webp.length <= 100_000)) {
+        return { kind: 'sticker', webp, animated: durationMs > 0 };
+      }
+      if (request.mode === 'sticker') continue;
+      if (durationMs === 0) throw new MediaError('Envie um vídeo um pouco mais longo para criar a figurinha com som.');
+
+      const audioPath = join(temp, 'sound.ogg');
+      await run([
+        '-map', '0:a:0', '-vn', '-sn', '-dn', '-af', 'apad', '-t', String(durationMs / 1000),
+        '-c:a', 'libopus', '-b:a', '32k', '-ar', '48000', '-ac', '1', audioPath,
+      ]);
+      return { kind: 'soundSticker', webp, opus: await readFile(audioPath, { signal }), durationMs };
+    }
+    throw new MediaError('A animação ficou grande demais. Tente um trecho de vídeo mais curto.');
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+export const stickerSize = size;

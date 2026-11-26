@@ -1,0 +1,100 @@
+import { resolve } from 'node:path';
+
+const defaultCommands = {
+  sticker: 'fig,sticker',
+  sound: 'som',
+  help: 'ajuda',
+  plan: 'plano',
+  group: 'grupo',
+};
+
+const commandVariables = {
+  sticker: 'DOGGIN_STICKER_COMMAND',
+  sound: 'DOGGIN_SOUND_COMMAND',
+  help: 'DOGGIN_HELP_COMMAND',
+  plan: 'DOGGIN_PLAN_COMMAND',
+  group: 'DOGGIN_GROUP_COMMAND',
+};
+
+export type Command = keyof typeof defaultCommands;
+export type SoundMode = 'native' | 'video';
+
+function entries(value: string): string[] {
+  return value.split(',').map(part => part.trim()).filter(Boolean);
+}
+
+function numberSetting(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number, max: number): number {
+  const value = env[name]?.trim();
+  if (!value) return fallback;
+  const number = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isInteger(number) || number < min || number > max) {
+    throw new Error(name + ' deve ser um inteiro de ' + min + ' a ' + max + '.');
+  }
+  return number;
+}
+
+export function stateDirectory(env = process.env): string {
+  return resolve(env.DOGGIN_DATA_DIR?.trim() || 'data');
+}
+
+export function readConfig(env = process.env) {
+  const prefix = env.DOGGIN_PREFIX?.trim() || '!';
+  if (!/^\S{1,4}$/u.test(prefix)) throw new Error('DOGGIN_PREFIX deve ter de 1 a 4 caracteres sem espaço.');
+
+  const commands = new Map<string, Command>();
+  const labels = {} as Record<Command, string>;
+  for (const key of Object.keys(defaultCommands) as Command[]) {
+    const variable = commandVariables[key];
+    const names = entries(env[variable] ?? defaultCommands[key]).map(name => name.toLocaleLowerCase('pt-BR'));
+    if (names.length === 0 || names.some(name => !/^[\p{L}\p{N}_-]{1,24}$/u.test(name))) {
+      throw new Error(variable + ' deve ter nomes separados por vírgula.');
+    }
+    for (const name of names) {
+      if (commands.has(name)) throw new Error('O comando ' + prefix + name + ' tem mais de uma definição.');
+      commands.set(name, key);
+    }
+    labels[key] = prefix + names[0];
+  }
+
+  const soundMode = env.DOGGIN_SOUND_MODE?.trim() || 'native';
+  if (soundMode !== 'native' && soundMode !== 'video') throw new Error('DOGGIN_SOUND_MODE deve ser native ou video.');
+
+  const timeZone = env.DOGGIN_TIME_ZONE?.trim() || 'America/Sao_Paulo';
+  const dayFormat = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const freeGroups = new Set(entries(env.DOGGIN_FREE_GROUPS ?? ''));
+  if ([...freeGroups].some(group => !/^[\d-]+@g\.us$/.test(group))) {
+    throw new Error('DOGGIN_FREE_GROUPS deve conter IDs de grupo terminados em @g.us.');
+  }
+  const siteUrl = new URL(env.DOGGIN_SITE_URL?.trim() || 'https://graveto-site.vercel.app/#planos');
+  if (siteUrl.protocol !== 'https:' || siteUrl.username || siteUrl.password) {
+    throw new Error('DOGGIN_SITE_URL deve ser um endereço HTTPS.');
+  }
+
+  return {
+    prefix,
+    commands,
+    labels,
+    soundMode,
+    dayFormat,
+    freeGroups,
+    siteUrl: siteUrl.href,
+    dataDir: stateDirectory(env),
+    freeQuota: numberSetting(env, 'DOGGIN_FREE_QUOTA', 3, 1, 100),
+    maxInputBytes: numberSetting(env, 'DOGGIN_MAX_INPUT_MB', 16, 1, 32) * 1024 ** 2,
+    maxSeconds: numberSetting(env, 'DOGGIN_MAX_SECONDS', 8, 1, 10),
+    workers: numberSetting(env, 'DOGGIN_WORKERS', 1, 1, 4),
+    queueSize: numberSetting(env, 'DOGGIN_QUEUE_SIZE', 10, 1, 50),
+    ffmpeg: env.FFMPEG_PATH?.trim() || 'ffmpeg',
+    ffprobe: env.FFPROBE_PATH?.trim() || 'ffprobe',
+  } satisfies { soundMode: SoundMode } & Record<string, unknown>;
+}
+
+export type Config = ReturnType<typeof readConfig>;
+
+export function parseCommand(value: string, config: Pick<Config, 'prefix' | 'commands'>) {
+  const text = value.trim();
+  if (!text.startsWith(config.prefix)) return;
+  const [name, ...words] = text.slice(config.prefix.length).trim().toLocaleLowerCase('pt-BR').split(/\s+/u);
+  const command = config.commands.get(name);
+  if (command) return { command, args: words };
+}
