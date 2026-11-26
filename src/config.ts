@@ -38,6 +38,8 @@ export function stateDirectory(env = process.env): string {
 }
 
 export function readConfig(env = process.env) {
+  const mode = env.DOGGIN_MODE?.trim() || 'production';
+  if (mode !== 'test' && mode !== 'production') throw new Error('DOGGIN_MODE deve ser test ou production.');
   const prefix = env.DOGGIN_PREFIX?.trim() || '!';
   if (!/^\S{1,4}$/u.test(prefix)) throw new Error('DOGGIN_PREFIX deve ter de 1 a 4 caracteres sem espaço.');
 
@@ -65,12 +67,13 @@ export function readConfig(env = process.env) {
   if ([...freeGroups].some(group => !/^[\d-]+@g\.us$/.test(group))) {
     throw new Error('DOGGIN_FREE_GROUPS deve conter IDs de grupo terminados em @g.us.');
   }
-  const siteUrl = new URL(env.DOGGIN_SITE_URL?.trim() || 'https://graveto-site.vercel.app/#planos');
+  const siteUrl = new URL(env.DOGGIN_SITE_URL?.trim() || 'https://doggin.vercel.app/#planos');
   if (siteUrl.protocol !== 'https:' || siteUrl.username || siteUrl.password) {
     throw new Error('DOGGIN_SITE_URL deve ser um endereço HTTPS.');
   }
 
   return {
+    mode,
     prefix,
     commands,
     labels,
@@ -84,6 +87,10 @@ export function readConfig(env = process.env) {
     maxSeconds: numberSetting(env, 'DOGGIN_MAX_SECONDS', 8, 1, 10),
     workers: numberSetting(env, 'DOGGIN_WORKERS', 1, 1, 4),
     queueSize: numberSetting(env, 'DOGGIN_QUEUE_SIZE', 10, 1, 50),
+    queueWaitMs: numberSetting(env, 'DOGGIN_QUEUE_WAIT_SECONDS', 45, 1, 120) * 1000,
+    sendIntervalMs: numberSetting(env, 'DOGGIN_SEND_INTERVAL_MS', 1500, 100, 30_000),
+    chatIntervalMs: numberSetting(env, 'DOGGIN_CHAT_INTERVAL_MS', 3000, 100, 60_000),
+    textQueueSize: numberSetting(env, 'DOGGIN_TEXT_QUEUE_SIZE', 6, 1, 20),
     ffmpeg: env.FFMPEG_PATH?.trim() || 'ffmpeg',
     ffprobe: env.FFPROBE_PATH?.trim() || 'ffprobe',
   } satisfies { soundMode: SoundMode } & Record<string, unknown>;

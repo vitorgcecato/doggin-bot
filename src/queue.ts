@@ -1,5 +1,5 @@
 interface Job {
-  owner: string;
+  owner?: string;
   run: () => Promise<void>;
 }
 
@@ -15,11 +15,15 @@ export class Queue {
     private readonly onError: (error: unknown) => void,
   ) {}
 
+  get size() {
+    return { running: this.#working, waiting: this.#waiting.length };
+  }
+
   add(job: Job) {
-    if (this.#owners.has(job.owner)) return 'already_queued';
+    if (job.owner !== undefined && this.#owners.has(job.owner)) return 'already_queued';
     if (this.#waiting.length >= this.maxWaiting) return 'full';
     this.#waiting.push(job);
-    this.#owners.add(job.owner);
+    if (job.owner !== undefined) this.#owners.add(job.owner);
     this.#start();
     return 'accepted';
   }
@@ -39,7 +43,7 @@ export class Queue {
       this.onError(error);
     } finally {
       this.#working -= 1;
-      this.#owners.delete(job.owner);
+      if (job.owner !== undefined) this.#owners.delete(job.owner);
       this.#start();
       if (this.#working === 0) {
         for (const resolve of this.#idleListeners) resolve();

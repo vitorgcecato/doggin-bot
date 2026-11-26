@@ -17,8 +17,9 @@ import { lockSession, Store } from './store.js';
 
 const terminalReasons = new Set([
   DisconnectReason.loggedOut, DisconnectReason.forbidden, DisconnectReason.connectionReplaced,
-  DisconnectReason.multideviceMismatch,
+  DisconnectReason.multideviceMismatch, DisconnectReason.badSession, 429,
 ]);
+const maxConnectionFailures = 6;
 
 function statusCode(error: Error | undefined) {
   const value = (error as { output?: { statusCode?: unknown } } | undefined)?.output?.statusCode;
@@ -33,23 +34,35 @@ async function runConnection(
   trace: (message: string) => void,
 ) {
   const active = new AbortController();
-  let wasConnected = false;
+  let connectedAt: number | undefined;
+  let showedQr = false;
+  let closed = false;
   let saves = Promise.resolve();
-  const finished = Promise.withResolvers<number | undefined>();
+  const finished = Promise.withResolvers<number | 'restricted' | undefined>();
 
   const onUpdate = (update: Partial<ConnectionState>) => {
+    if (update.reachoutTimeLock?.isActive) {
+      active.abort();
+      finished.resolve('restricted');
+      return;
+    }
     if (update.qr) {
+      showedQr = true;
       trace('Escaneie o QR em WhatsApp > Aparelhos conectados.');
       qr.generate(update.qr, { small: true });
     }
     if (update.connection === 'open') {
-      wasConnected = true;
+      connectedAt = performance.now();
       trace('Doggin conectado.');
     }
-    if (update.connection === 'close') finished.resolve(statusCode(update.lastDisconnect?.error));
+    if (update.connection === 'close') {
+      closed = true;
+      active.abort();
+      finished.resolve(statusCode(update.lastDisconnect?.error));
+    }
   };
   const onMessages = ({ messages, type }: BaileysEventMap['messages.upsert']) => {
-    if (type !== 'notify') return;
+    if (type !== 'notify' || active.signal.aborted || connectedAt === undefined) return;
     for (const message of messages) {
       void bot.receive(socket, message, active.signal).catch(() => {
         if (!active.signal.aborted) console.error('Falha ao receber um comando.');
@@ -59,7 +72,10 @@ async function runConnection(
   const onCreds = () => {
     saves = saves.then(saveCreds).catch(() => console.error('O Doggin não conseguiu salvar a sessão.'));
   };
-  const onStop = () => finished.resolve(undefined);
+  const onStop = () => {
+    active.abort();
+    finished.resolve(undefined);
+  };
 
   socket.ev.on('connection.update', onUpdate);
   socket.ev.on('messages.upsert', onMessages);
@@ -68,15 +84,16 @@ async function runConnection(
   if (stop.aborted) onStop();
   try {
     const code = await finished.promise;
-    return { code, wasConnected };
+    return { code, showedQr, stable: connectedAt !== undefined && performance.now() - connectedAt >= 60_000 };
   } finally {
     active.abort();
     stop.removeEventListener('abort', onStop);
     socket.ev.off('connection.update', onUpdate);
     socket.ev.off('messages.upsert', onMessages);
     socket.ev.off('creds.update', onCreds);
-    socket.end(undefined);
+    if (!closed) await socket.end(undefined);
     await saves;
+    await bot.idle();
   }
 }
 
@@ -103,11 +120,24 @@ async function main() {
 async function startBot(config: ReturnType<typeof readConfig>, session: string, stop: AbortSignal) {
   const store = new Store(join(config.dataDir, 'doggin.sqlite'));
   const bot = new Doggin(config, store);
+  const metrics = setInterval(() => console.log('Filas do Doggin', JSON.stringify(bot.status())), 60_000);
+  metrics.unref();
+  const cleanup = setInterval(() => {
+    try {
+      store.pruneRequests();
+    } catch {
+      console.error('Não consegui limpar o histórico antigo de pedidos.');
+    }
+  }, 60 * 60_000);
+  cleanup.unref();
   try {
     store.recover();
     const auth = await useMultiFileAuthState(session);
     const logger = pino({ level: 'silent' });
-    let backoff = 1_000;
+    let failures = 0;
+    if (config.mode === 'test') {
+      console.log('Modo de teste. Use ' + config.labels.sticker + ' ou ' + config.labels.sound + ' na conversa com você mesmo.');
+    }
     while (!stop.aborted) {
       const socket = makeWASocket({
         auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, logger) },
@@ -119,23 +149,36 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
         connectTimeoutMs: 20_000,
         defaultQueryTimeoutMs: 20_000,
       });
-      const { code, wasConnected } = await runConnection(socket, bot, auth.saveCreds, stop, console.log);
+      const { code, showedQr, stable } = await runConnection(socket, bot, auth.saveCreds, stop, console.log);
       if (stop.aborted) break;
-      if (terminalReasons.has(code ?? 0)) {
+      if (code === 'restricted') {
+        console.error('O WhatsApp sinalizou uma restrição na conta. O Doggin encerrou os envios.');
+        break;
+      }
+      if (code !== undefined && terminalReasons.has(code)) {
         console.error('O WhatsApp encerrou a sessão (' + code + '). Confira os aparelhos vinculados e reinicie o Doggin.');
         break;
       }
-      if (wasConnected) backoff = 1_000;
-      const wait = code === DisconnectReason.restartRequired ? 500 : backoff;
+      if (showedQr && code === DisconnectReason.timedOut) {
+        console.error('O tempo do QR acabou. Reinicie o Doggin quando estiver pronto para vincular.');
+        break;
+      }
+      failures = stable ? 1 : failures + 1;
+      if (failures >= maxConnectionFailures) {
+        console.error('O Doggin interrompeu as tentativas. Confira a conexão e o vínculo no WhatsApp antes de reiniciar.');
+        break;
+      }
+      const wait = code === DisconnectReason.restartRequired && failures === 1 ? 500 : 1000 * 2 ** (failures - 1);
       console.log('Reconectando em ' + wait / 1000 + ' s.');
       try {
         await delay(wait, undefined, { signal: stop });
       } catch (error) {
         if (!stop.aborted) throw error;
       }
-      backoff = Math.min(backoff * 2, 60_000);
     }
   } finally {
+    clearInterval(metrics);
+    clearInterval(cleanup);
     await bot.idle();
     store.close();
   }

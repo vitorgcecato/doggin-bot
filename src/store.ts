@@ -28,7 +28,8 @@ export class Store {
       '  counts INTEGER NOT NULL CHECK (counts IN (0, 1)),' +
       '  state TEXT NOT NULL CHECK (state IN (\'queued\', \'sending\', \'sent\'))' +
       ') STRICT;' +
-      'CREATE INDEX IF NOT EXISTS requests_user_day ON requests (user_id, day) WHERE counts = 1;',
+      'CREATE INDEX IF NOT EXISTS requests_user_day ON requests (user_id, day) WHERE counts = 1;' +
+      'CREATE INDEX IF NOT EXISTS requests_created ON requests (created_ms);',
     );
   }
 
@@ -129,7 +130,11 @@ export class Store {
 
   recover(now = Date.now()) {
     this.#db.exec("DELETE FROM requests WHERE state = 'queued'");
-    this.#db.prepare('DELETE FROM requests WHERE created_ms < ?').run(now - 7 * dayMs);
+    this.pruneRequests(now);
+  }
+
+  pruneRequests(now = Date.now()) {
+    this.#db.prepare("DELETE FROM requests WHERE created_ms < ? AND state <> 'queued'").run(now - 7 * dayMs);
   }
 
   close() {

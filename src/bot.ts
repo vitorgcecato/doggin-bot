@@ -1,47 +1,81 @@
-import { isJidGroup, isLidUser, isPnUser } from '@whiskeysockets/baileys';
+import { isJidGroup, isLidUser, isPnUser, jidNormalizedUser } from '@whiskeysockets/baileys';
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import type { Config } from './config.js';
 import { parseCommand } from './config.js';
 import { convertMedia, MediaError } from './media.js';
 import { findMedia, loadMedia, messageText, senderIds } from './messages.js';
+import { Outbox } from './outbox.js';
 import { Queue } from './queue.js';
 import { prepareReply } from './replies.js';
 import type { Store } from './store.js';
 
 type Media = NonNullable<ReturnType<typeof findMedia>>;
 type Mode = Parameters<typeof convertMedia>[1]['mode'];
+type CommandRequest = { chat: string; id: string; group: boolean; parsed: NonNullable<ReturnType<typeof parseCommand>> };
 
 export class Doggin {
   readonly #queue: Queue;
+  readonly #outbox: Outbox;
+  readonly #receiving = new Set<Promise<void>>();
+  readonly #requests = { accepted: 0, saturated: 0, expired: 0 };
 
   constructor(private readonly config: Config, private readonly store: Store) {
     this.#queue = new Queue(config.workers, config.queueSize, () => console.error('Falha ao finalizar uma tarefa.'));
+    this.#outbox = new Outbox(config);
   }
 
-  idle() {
-    return this.#queue.idle();
+  status() {
+    return { incoming: this.#receiving.size, conversion: { ...this.#queue.size, ...this.#requests }, outgoing: this.#outbox.status() };
+  }
+
+  async idle() {
+    await Promise.allSettled(this.#receiving);
+    await this.#queue.idle();
+    await this.#outbox.idle();
   }
 
   async receive(socket: WASocket, incoming: WAMessage, signal: AbortSignal) {
     const { remoteJid: chat, id, fromMe } = incoming.key;
-    if (!chat || !id || fromMe || signal.aborted) return;
+    if (!chat || !id || signal.aborted) return;
     const group = Boolean(isJidGroup(chat));
     if (!group && !isPnUser(chat) && !isLidUser(chat)) return;
     const parsed = parseCommand(messageText(incoming.message), this.config);
     if (!parsed) return;
 
+    if (this.config.mode === 'test') {
+      const ownIds = [socket.user?.id, socket.user?.lid, socket.user?.phoneNumber].map(jidNormalizedUser).filter(Boolean);
+      const chatIds = [chat, incoming.key.remoteJidAlt ?? undefined].map(jidNormalizedUser);
+      if (group || !fromMe || !chatIds.some(jid => ownIds.includes(jid))) return;
+    } else if (fromMe) return;
+
+    if (this.#receiving.size >= this.config.queueSize + this.config.workers + this.config.textQueueSize) {
+      this.#requests.saturated += 1;
+      return;
+    }
+    const work = this.#handle(socket, incoming, { chat, id, group, parsed }, signal);
+    this.#receiving.add(work);
+    try {
+      await work;
+    } finally {
+      this.#receiving.delete(work);
+    }
+  }
+
+  async #handle(socket: WASocket, incoming: WAMessage, request: CommandRequest, signal: AbortSignal) {
+    const { chat, id, group, parsed } = request;
     const { user, lid, phone } = await senderIds(socket, incoming, group);
     if (!user || signal.aborted) return;
     if (lid && phone) this.store.rememberIdentity(lid, phone);
 
+    const testing = this.config.mode === 'test';
     const now = Date.now();
     const day = this.config.dayFormat.format(now);
     const expires = this.store.plusUntil(user);
     const labels = this.config.labels;
-    const reply = async (text: string) => {
-      signal.throwIfAborted();
+    const destination = group ? chat : user;
+    const reply = (text: string) => this.#outbox.send(destination, 'text', signal, async () => {
       await socket.sendMessage(chat, { text, linkPreview: null }, { quoted: incoming });
-    };
+    });
     const { command, args } = parsed;
 
     if (command === 'help') {
@@ -60,6 +94,10 @@ export class Doggin {
         await reply(user);
         return;
       }
+      if (testing) {
+        await reply('Doggin em modo de teste. Envie uma mídia para você mesmo com ' + labels.sticker + ' ou ' + labels.sound + '.');
+        return;
+      }
       const balance = Math.max(0, this.config.freeQuota - this.store.used(user, day));
       const expiry = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeZone: this.config.dayFormat.resolvedOptions().timeZone });
       await reply(expires > now
@@ -72,7 +110,7 @@ export class Doggin {
       return;
     }
 
-    if (!group && expires <= now) {
+    if (!testing && !group && expires <= now) {
       await reply('Criar figurinhas no privado é um recurso do Doggin Plus.\n' + this.config.siteUrl);
       return;
     }
@@ -93,24 +131,38 @@ export class Doggin {
     }
 
     const key = JSON.stringify([chat, id]);
-    const reservation = this.store.reserve(key, user, day, this.config.freeQuota, now);
+    const reservation = this.store.reserve(key, user, day, testing ? Infinity : this.config.freeQuota, now);
     if (reservation === 'duplicate') return;
     if (reservation === 'quota') {
       await reply('Você usou as ' + this.config.freeQuota + ' figurinhas de hoje. A cota do Free renova à meia-noite.\n' + this.config.siteUrl);
       return;
     }
     const mode = command === 'sticker' ? 'sticker' : video ? 'video' : this.config.soundMode;
+    const queuedAt = performance.now();
     const enqueued = this.#queue.add({
       owner: user,
-      run: () => this.#convert(socket, chat, incoming, media, mode, key, reply, signal),
+      run: async () => {
+        if (signal.aborted || performance.now() - queuedAt >= this.config.queueWaitMs) {
+          this.store.cancel(key);
+          if (!signal.aborted) {
+            this.#requests.expired += 1;
+            await reply('O tempo de espera do pedido acabou. Envie a mídia de novo.');
+          }
+          return;
+        }
+        await this.#convert(socket, incoming, media, mode, { chat, destination, key }, reply, signal);
+      },
     });
     if (enqueued !== 'accepted') {
+      if (enqueued === 'full') this.#requests.saturated += 1;
       this.store.cancel(key);
       await reply(enqueued === 'full' ? 'A fila está cheia. Tente novamente em instantes.' : 'Seu pedido anterior ainda está na fila.');
+    } else {
+      this.#requests.accepted += 1;
     }
   }
 
-  async #groupCommand(group: boolean, chat: string, user: string, args: string[], reply: (text: string) => Promise<void>) {
+  async #groupCommand(group: boolean, chat: string, user: string, args: string[], reply: (text: string) => Promise<boolean>) {
     const label = this.config.labels.group;
     if (!group) {
       await reply('Use ' + label + ' dentro do grupo onde o Doggin foi adicionado.');
@@ -140,26 +192,32 @@ export class Doggin {
 
   async #convert(
     socket: WASocket,
-    chat: string,
     incoming: WAMessage,
     media: Media,
     mode: Mode,
-    key: string,
-    reply: (text: string) => Promise<void>,
+    target: { chat: string; destination: string; key: string },
+    reply: (text: string) => Promise<boolean>,
     signal: AbortSignal,
   ) {
+    const { chat, destination, key } = target;
     let sending = false;
     try {
       const bytes = await loadMedia(media, this.config.maxInputBytes, signal);
       const result = await convertMedia(bytes, { mode, signal }, this.config);
       signal.throwIfAborted();
-      const message = await prepareReply(socket, chat, incoming, result);
+      const { message, key: { id: messageId } } = await prepareReply(socket, chat, incoming, result);
       signal.throwIfAborted();
-      if (!message.message || !message.key.id) throw new Error('Mensagem de saída vazia.');
-      this.store.beginSend(key);
-      sending = true;
-      await socket.relayMessage(chat, message.message, { messageId: message.key.id });
-      this.store.markSent(key);
+      if (!message || !messageId) throw new Error('Mensagem de saída vazia.');
+      const delivered = await this.#outbox.send(destination, 'media', signal, async () => {
+        this.store.beginSend(key);
+        sending = true;
+        await socket.relayMessage(chat, message, { messageId });
+        this.store.markSent(key);
+      });
+      if (!delivered && !sending) {
+        this.store.cancel(key);
+        if (!signal.aborted) await reply('O tempo de espera para enviar a figurinha acabou. Envie a mídia de novo.');
+      }
     } catch (error) {
       this.store.cancel(key);
       if (signal.aborted) return;

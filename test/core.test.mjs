@@ -7,6 +7,7 @@ import { proto } from '@whiskeysockets/baileys';
 import { readConfig, parseCommand } from '../dist/config.js';
 import { Store, lockSession } from '../dist/store.js';
 import { Queue } from '../dist/queue.js';
+import { Outbox } from '../dist/outbox.js';
 import { findMedia, messageText, loadMedia } from '../dist/messages.js';
 import { attachAudio } from '../dist/sound.js';
 
@@ -108,6 +109,46 @@ test('a fila impede duas conversões do mesmo usuário e mantém a ordem', async
   await queue.idle();
   assert.deepEqual(order, ['a', 'b']);
   assert.deepEqual(errors, []);
+});
+
+test('a fila de envio limita texto, reserva uma vaga para mídia e espaça as mensagens', async () => {
+  const outbox = new Outbox({ workers: 1, textQueueSize: 2, sendIntervalMs: 15, chatIntervalMs: 45, queueWaitMs: 5_000 });
+  const signal = new AbortController().signal;
+  const started = [];
+  const release = Promise.withResolvers();
+  const first = outbox.send('a', 'text', signal, async () => {
+    started.push(performance.now());
+    await release.promise;
+  });
+  const unexpected = async () => assert.fail('Envio excedente aceito');
+  assert.equal(await outbox.send('a', 'text', signal, unexpected), false);
+  const media = outbox.send('a', 'media', signal, async () => started.push(performance.now()));
+  const second = outbox.send('b', 'text', signal, async () => started.push(performance.now()));
+  assert.equal(await outbox.send('c', 'text', signal, unexpected), false);
+  assert.equal(await outbox.send('d', 'media', signal, unexpected), false);
+  assert.equal(started.length, 1);
+  assert.deepEqual(outbox.status(), { running: 1, waiting: 2, sent: 0, discarded: 3, failed: 0 });
+  release.resolve();
+  assert.deepEqual(await Promise.all([first, media, second]), [true, true, true]);
+  await outbox.idle();
+  assert.ok(started[1] - started[0] >= 44, 'intervalo na mesma conversa');
+  assert.ok(started[2] - started[1] >= 14, 'intervalo global');
+  assert.deepEqual(outbox.status(), { running: 0, waiting: 0, sent: 3, discarded: 3, failed: 0 });
+});
+
+test('a fila de envio descarta mensagens vencidas ou canceladas antes de chamar o transporte', async () => {
+  const outbox = new Outbox({ workers: 1, textQueueSize: 2, sendIntervalMs: 10_000, chatIntervalMs: 10_000, queueWaitMs: 1000 });
+  const abort = new AbortController();
+  const release = Promise.withResolvers();
+  const inFlight = outbox.send('a', 'text', abort.signal, () => release.promise);
+  const cancelled = outbox.send('b', 'text', abort.signal, async () => assert.fail('Envio após desconexão'));
+  abort.abort();
+  release.resolve();
+  assert.equal(await inFlight, true);
+  assert.equal(await cancelled, false);
+  assert.equal(await outbox.send('c', 'media', new AbortController().signal, async () => assert.fail('Envio vencido')), false);
+  await outbox.idle();
+  assert.equal(outbox.status().discarded, 2);
 });
 
 test('reconhece mídia na legenda ou citada e preserva a visualização única', () => {

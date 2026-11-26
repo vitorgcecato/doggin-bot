@@ -1,12 +1,38 @@
+x-bot: &bot
+  build: .
+  init: true
+  stop_grace_period: 45s
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   bot:
-    build: .
-    init: true
+    <<: *bot
     restart: "on-failure:5"
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     volumes:
       - doggin-data:/app/data
-    stop_grace_period: 45s
+
+  bot-test:
+    <<: *bot
+    profiles: [test]
+    environment:
+      DOGGIN_MODE: test
+    volumes:
+      - doggin-test-data:/app/data
+
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      target: tests
+    network_mode: none
 
 volumes:
   doggin-data:
+  doggin-test-data:
