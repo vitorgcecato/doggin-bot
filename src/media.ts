@@ -20,12 +20,12 @@ const videoFit = `scale=w='max(2,trunc(ih*dar*${videoScale}/2)*2)':h='max(2,trun
 const squareCrop = "crop=w='max(1,min(iw,ih/sar))':h='max(1,min(ih,iw*sar))':exact=1";
 const animationProfiles = [[15, 78], [12, 64], [10, 50], [8, 36], [6, 22], [5, 12]] as const;
 // FPS, qualidade WebP, resolução antes de ampliar e esforço de compressão opcional.
-const longSoundProfiles = [[8, 30, 256], [8, 15, 192, 3], [6, 22, 192], [4, 14, 176], [2, 8, 128]] as const;
-const extendedSoundProfiles = [[3, 18, 144], [2, 7, 80], [1, 8, 80], [0.5, 6, 64]] as const;
+const longSoundProfiles = [[8, 16, 160], [6, 18, 160], [4, 14, 144], [2, 10, 128]] as const;
+const extendedSoundProfiles = [[3, 16, 144], [2, 10, 112], [1, 10, 96], [0.5, 8, 80]] as const;
+const compactAnimation = [10, 128, 2] as const;
 // Estimativa de compressão pelo número de quadros antes de testar o arquivo inteiro.
 const sourceProfiles = [
-  [80, 78, 512, 4], [160, 45, 320, 3], [320, 15, 224, 2], [450, 8, 192, 2],
-  [520, 2, 176, 2], [640, 0, 192, 2], [1000, 0, 128, 2], [Infinity, 0, 96, 2],
+  [80, 78, 512, 4], [160, 45, 320, 3], [320, 18, 192, 3], [Infinity, ...compactAnimation],
 ] as const;
 
 export class MediaError extends Error {}
@@ -83,7 +83,7 @@ export async function checkMediaTools(config: Tools) {
     exec(config.ffmpeg, ['-hide_banner', '-encoders'], options),
     exec(config.ffprobe, ['-version'], options),
   ]);
-  for (const codec of ['libwebp', 'libwebp_anim', 'libopus', 'libx264', 'aac']) {
+  for (const codec of ['libwebp', 'libopus', 'libx264', 'aac']) {
     if (!new RegExp('\\b' + codec + '\\b').test(stdout)) throw new Error('O FFmpeg precisa do encoder ' + codec + '.');
   }
 }
@@ -108,6 +108,7 @@ async function probe(input: string, config: Tools, signal: AbortSignal) {
   const staticImage = ['png_pipe', 'jpeg_pipe', 'webp_pipe'].includes(info.format?.format_name ?? '');
   const videoSeconds = durationInSeconds(picture?.duration);
   const audioSeconds = durationInSeconds(audioStream?.duration);
+  const averageFps = framesPerSecond(picture?.avg_frame_rate);
   const canCopyVideo = picture?.codec_name === 'h264' && picture.pix_fmt === 'yuv420p' && audioStream?.codec_name === 'aac'
     && videoSeconds !== undefined && audioSeconds !== undefined && Math.abs(videoSeconds - audioSeconds) <= 0.05;
   return {
@@ -116,32 +117,51 @@ async function probe(input: string, config: Tools, signal: AbortSignal) {
     canCopyVideo,
     videoSeconds,
     estimatedSeconds: videoSeconds ?? durationInSeconds(info.format?.duration),
-    videoFps: framesPerSecond(picture?.avg_frame_rate) ?? framesPerSecond(picture?.r_frame_rate),
+    videoFps: averageFps ?? framesPerSecond(picture?.r_frame_rate),
+    // Sem taxa média, a taxa nominal pode representar a base de tempo de um APNG.
+    preserveTiming: averageFps === undefined || averageFps <= maxAnimationFps,
     colorRepair: colorMetadataRepair(picture),
   };
 }
 
-function webpTiming(file: Buffer) {
-  if (file.toString('ascii', 0, 4) !== 'RIFF' || file.toString('ascii', 8, 12) !== 'WEBP') {
-    return { durationMs: 0, shortestFrameMs: Infinity };
-  }
-  let durationMs = 0;
-  let shortestFrameMs = Infinity;
-  let lastFrameDurationAt: number | undefined;
+function* webpChunks(file: Buffer) {
+  if (file.toString('ascii', 0, 4) !== 'RIFF' || file.toString('ascii', 8, 12) !== 'WEBP') return;
   for (let position = 12; position + 8 <= file.length;) {
     const tag = file.toString('ascii', position, position + 4);
     const length = file.readUInt32LE(position + 4);
     const data = position + 8;
     if (data + length > file.length) throw new Error('WebP de saída incompleto.');
+    yield { tag, data, length };
+    position = data + length + (length % 2);
+  }
+}
+
+function webpTiming(file: Buffer) {
+  let durationMs = 0;
+  let shortestFrameMs = Infinity;
+  let lastFrameDurationAt: number | undefined;
+  for (const { tag, data, length } of webpChunks(file)) {
     if (tag === 'ANMF' && length >= 16) {
       lastFrameDurationAt = data + 12;
       const frameMs = file.readUIntLE(lastFrameDurationAt, 3);
       durationMs += frameMs;
       shortestFrameMs = Math.min(shortestFrameMs, frameMs);
     }
-    position = data + length + (length % 2);
   }
   return { durationMs, shortestFrameMs, lastFrameDurationAt };
+}
+
+function setIndependentFrames(file: Buffer) {
+  let canvasFlags: number | undefined;
+  for (const { tag, data, length } of webpChunks(file)) {
+    if (tag === 'VP8X' && length >= 10) canvasFlags = data;
+    if (tag !== 'ANMF' || length < 24) continue;
+    // O quadro inteiro substitui o anterior, inclusive nos pixels transparentes.
+    file[data + 15] |= 0x02;
+    if (canvasFlags !== undefined && file.toString('ascii', data + 16, data + 20) === 'ALPH') {
+      file[canvasFlags] |= 0x10;
+    }
+  }
 }
 
 export function webpDuration(file: Buffer): number {
@@ -167,7 +187,8 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
   try {
     let source = join(temp, 'input');
     await writeFile(source, input, { mode: 0o600, signal });
-    const { staticImage, audio, canCopyVideo, videoSeconds, estimatedSeconds, videoFps, colorRepair } = await probe(source, config, signal);
+    const { staticImage, audio, canCopyVideo, videoSeconds, estimatedSeconds, videoFps, preserveTiming, colorRepair } =
+      await probe(source, config, signal);
     const requestedMode = request.mode === 'sticker' && request.preferAudio && !staticImage && audio ? 'native' : request.mode;
     const useVideo = requestedMode === 'native' && request.preferQuality
       && (estimatedSeconds ?? config.soundMaxSeconds) > shortSoundSeconds;
@@ -235,27 +256,24 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     const loopCount = mode === 'native' ? '1' : '0';
     const sourceFps = Math.min(videoFps ?? Infinity, maxAnimationFps);
     const tryAnimation = async ([targetFps, quality, detail, effort = longSound ? 2 : 4]: AnimationProfile,
-      preserveTiming = false, runSignal = signal): Promise<{ bytes: number; animation?: Animation }> => {
+      originalTiming = false, runSignal = signal): Promise<{ bytes: number; animation?: Animation }> => {
       const fps = Math.min(targetFps, sourceFps);
       const frames = 'fps=' + fps + (mode === 'native' ? ':start_time=0' : '');
-      const filters = preserveTiming ? stickerCrop(detail) : frames + ',' + stickerCrop(detail);
-      const timingOptions = preserveTiming ? ['-fps_mode', 'passthrough', '-enc_time_base', '1:1000'] : [];
-      const encodeAnimation = async (codec: 'libwebp_anim' | 'libwebp') => {
-        await run([
-          '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds),
-          '-vf', filters, ...timingOptions,
-          '-c:v', codec, '-compression_level', String(effort), '-quality', String(quality), '-loop', loopCount, path,
-        ], runSignal);
-        return readFile(path, { signal: runSignal });
-      };
-      let webp = await encodeAnimation('libwebp_anim');
-      if (webp.length > maxAnimationBytes) return { bytes: webp.length };
-      let timing = webpTiming(webp);
-      if (mode === 'native' && timing.durationMs === 0) {
-        // libwebp_anim pode condensar uma cena parada em uma imagem estática.
-        webp = await encodeAnimation('libwebp');
-        if (webp.length > maxAnimationBytes) return { bytes: webp.length };
-        timing = webpTiming(webp);
+      const filters = originalTiming ? stickerCrop(detail) : frames + ',' + stickerCrop(detail);
+      const timingOptions = originalTiming ? ['-fps_mode', 'passthrough', '-enc_time_base', '1:1000'] : [];
+      // Codifica o quadro inteiro para evitar resíduos da composição com quadros anteriores.
+      await run([
+        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds),
+        '-vf', filters, ...timingOptions,
+        '-c:v', 'libwebp', '-compression_level', String(effort), '-quality', String(quality), '-loop', loopCount,
+        '-fs', String(2 * maxAnimationBytes), path,
+      ], runSignal);
+      const webp = await readFile(path, { signal: runSignal });
+      const timing = webpTiming(webp);
+      if (webp.length > maxAnimationBytes) {
+        // Uma tentativa interrompida pelo teto de tamanho ainda informa o custo por segundo.
+        const scale = timing.durationMs > 0 ? Math.max(1, clipSeconds * 1000 / timing.durationMs) : 1;
+        return { bytes: webp.length * scale };
       }
       if (mode === 'native' && timing.durationMs === 0) {
         throw new MediaError('Envie um vídeo um pouco mais longo para criar a figurinha com som.');
@@ -270,21 +288,21 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     if (videoFps !== undefined) {
       // Reserva tempo do processamento para a conversão de reserva em vídeos mais pesados.
       const sourceDeadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-      const preserveTiming = videoFps <= maxAnimationFps;
       const [, quality, detail, effort] = sourceProfiles.find(([maximum]) => maximum >= sourceFps * clipSeconds)!;
       try {
         let attempt = await tryAnimation([sourceFps, quality, detail, effort], preserveTiming, sourceDeadline);
         if (!attempt.animation && attempt.bytes <= maxAnimationBytes && preserveTiming) {
           attempt = await tryAnimation([sourceFps, quality, detail, effort], false, sourceDeadline);
         }
-        if (!attempt.animation && attempt.bytes > maxAnimationBytes && (quality !== 0 || detail !== 96)) {
-          attempt = await tryAnimation([sourceFps, 0, 96, 2], preserveTiming, sourceDeadline);
+        if (!attempt.animation && attempt.bytes > maxAnimationBytes && quality > compactAnimation[0]) {
+          attempt = await tryAnimation([sourceFps, ...compactAnimation], preserveTiming, sourceDeadline);
         }
         let testedFps = sourceFps;
         for (let retry = 0; retry < 2 && !attempt.animation && attempt.bytes > maxAnimationBytes; retry++) {
-          const estimatedFps = Math.min(Math.ceil(testedFps) - 1, Math.floor(testedFps * maxAnimationBytes / attempt.bytes));
-          if (estimatedFps <= profiles[0][0]) break;
-          attempt = await tryAnimation([estimatedFps, 0, 96, 2], false, sourceDeadline);
+          const projectedFps = testedFps * maxAnimationBytes / attempt.bytes;
+          const estimatedFps = Math.floor(10 * Math.min(testedFps - 0.1, projectedFps)) / 10;
+          if (estimatedFps < 2) break;
+          attempt = await tryAnimation([estimatedFps, ...compactAnimation], false, sourceDeadline);
           testedFps = estimatedFps;
         }
         animation = attempt.animation;
@@ -301,6 +319,7 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     }
     if (!animation) throw new MediaError('A animação ficou grande demais. Tente um trecho de vídeo mais curto.');
     const { webp, timing, fps } = animation;
+    if (timing.durationMs > 0) setIndependentFrames(webp);
     if (mode === 'sticker') return { kind: 'sticker', webp, animated: timing.durationMs > 0 };
 
     const endMs = Math.round(Math.min(seconds, videoSeconds ?? timing.durationMs / 1000) * 1000);

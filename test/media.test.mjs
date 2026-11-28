@@ -117,6 +117,22 @@ test('GIF e vídeo sem faixa de áudio viram WebP animado abaixo de 500 KB', asy
   }
 });
 
+test('um quadro transparente substitui o quadro opaco anterior mantendo a cadência do APNG', async () => {
+  const file = join(dir, 'transparente.png');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', "color=red:s=64x64:r=2:d=1,format=rgba,geq=r=255:g=0:b=0:a='255*eq(N,0)'",
+    '-frames:v', '2', '-c:v', 'apng', '-threads', '1', '-f', 'apng', file,
+  ], { timeout: 10_000 });
+  const result = await convertMedia(await readFile(file), { mode: 'sticker' }, config);
+  assert.equal(result.kind, 'sticker');
+  const frames = [...webpChunks(result.webp)].filter(({ tag }) => tag === 'ANMF');
+  assert.deepEqual(frames.map(({ offset }) => result.webp.readUIntLE(offset + 20, 3)), [500, 500]);
+  const transparent = frames[1].offset;
+  assert.equal(result.webp[20] & 0x10, 0x10);
+  assert.equal(result.webp[transparent + 23] & 0x02, 0x02);
+  assert.equal(result.webp.toString('ascii', transparent + 24, transparent + 28), 'ALPH');
+});
+
 test('o som nativo gera uma faixa Opus sincronizada com a animação', async () => {
   for (const [source, request] of [[video, { mode: 'native' }], [stillVideo, { mode: 'sticker', preferAudio: true }]]) {
     const result = await convertMedia(source, request, config);
@@ -222,7 +238,7 @@ test('a figurinha preserva a cadência original com quadros regulares e variáve
   assert.deepEqual(unevenTimes, Array.from({ length: 5 }, () => [80, 40, 40]).flat());
 });
 
-test('uma figurinha sonora detalhada aproveita o limite do WebP para manter o movimento', async () => {
+test('uma figurinha sonora detalhada mantém o movimento em quadros WebP independentes', async () => {
   const file = join(dir, 'moving-sound.mp4');
   await exec(config.ffmpeg, [
     '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x160:r=24:d=12.5',
@@ -234,9 +250,13 @@ test('uma figurinha sonora detalhada aproveita o limite do WebP para manter o mo
   assert.equal(result.durationMs, 12_500);
   assert.equal(webpDuration(result.webp), result.durationMs);
   assert.ok(result.webp.length <= 500_000);
-  const frameTimes = [...webpChunks(result.webp)].filter(({ tag }) => tag === 'ANMF')
-    .map(({ offset }) => result.webp.readUIntLE(offset + 20, 3));
-  assert.ok(frameTimes.length >= 100, `A animação ficou com ${frameTimes.length} quadros`);
+  const frames = [...webpChunks(result.webp)].filter(({ tag }) => tag === 'ANMF');
+  assert.ok(frames.length >= 100, `A animação ficou com ${frames.length} quadros`);
+  for (const { offset } of frames) {
+    const bounds = [8, 11, 14, 17].map(field => result.webp.readUIntLE(offset + field, 3));
+    assert.deepEqual(bounds, [0, 0, 511, 511]);
+    assert.equal(result.webp[offset + 23] & 0x02, 0x02);
+  }
   await writeFile(join(dir, 'moving-sound.ogg'), result.opus);
   assert.equal((await decodedSamples('moving-sound.ogg')).length / 2, result.durationMs * 48);
 });
