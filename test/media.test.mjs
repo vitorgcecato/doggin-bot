@@ -73,7 +73,7 @@ function animationLoops(webp) {
 async function decodedSamples(name) {
   const { stdout } = await exec(config.ffmpeg, [
     '-v', 'error', '-i', join(dir, name), '-map', '0:a:0', '-f', 's16le', 'pipe:1',
-  ], { encoding: 'buffer', maxBuffer: 3 * 1024 * 1024 });
+  ], { encoding: 'buffer', maxBuffer: 12 * 1024 * 1024 });
   return stdout;
 }
 
@@ -137,7 +137,8 @@ test('o áudio que passa do final do vídeo termina com o ciclo da figurinha', a
   ], { timeout: 10_000 });
   const result = await convertMedia(await readFile(file), { mode: 'native' }, readConfig({}));
   assert.equal(result.kind, 'soundSticker');
-  assert.ok(result.durationMs >= 1_990 && result.durationMs <= 2_010);
+  assert.equal(result.durationMs, 2_000);
+  assert.equal(webpDuration(result.webp), result.durationMs);
   assert.equal(animationLoops(result.webp), 1);
   await writeFile(join(dir, 'audio-trimmed.ogg'), result.opus);
   assert.equal((await decodedSamples('audio-trimmed.ogg')).length / 2, result.durationMs * 48);
@@ -168,7 +169,8 @@ test('uma figurinha sonora de 30 segundos cabe em 500 KB com áudio e animação
     '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=32',
     '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-crf', '29', '-c:a', 'aac', '-shortest', file,
   ], { timeout: 10_000 });
-  const result = await convertMedia(await readFile(file), { mode: 'sticker', preferAudio: true }, readConfig({}));
+  const result = await convertMedia(await readFile(file), { mode: 'sticker', preferAudio: true },
+    readConfig({ DOGGIN_SOUND_MAX_SECONDS: '30' }));
   assert.equal(result.kind, 'soundSticker');
   assert.equal(result.durationMs, 30_000);
   assert.equal(webpDuration(result.webp), result.durationMs);
@@ -184,6 +186,28 @@ test('uma figurinha sonora de 30 segundos cabe em 500 KB com áudio e animação
     peak = Math.max(peak, Math.abs(samples.readInt16LE(i)));
   }
   assert.ok(peak > 512, 'O tom de teste precisa continuar presente no fim do áudio');
+});
+
+test('vídeo longo com metadados de cor reservados vira figurinha com o áudio até o último quadro', async () => {
+  const file = join(dir, 'reserved-color.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=12:d=75.25',
+    '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=76',
+    '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-crf', '30', '-c:a', 'aac',
+    '-bsf:v', 'h264_metadata=matrix_coefficients=3:colour_primaries=3:transfer_characteristics=3', file,
+  ], { timeout: 10_000 });
+  const input = await readFile(file);
+  const { streams } = await probe('original-color.mp4', input);
+  assert.equal(streams[0].color_space, 'reserved');
+
+  const result = await convertMedia(input, { mode: 'sticker', preferAudio: true }, readConfig({}));
+  assert.equal(result.kind, 'soundSticker');
+  assert.equal(result.durationMs, 75_250);
+  assert.equal(webpDuration(result.webp), result.durationMs);
+  assert.equal(animationLoops(result.webp), 1);
+  assert.ok(result.webp.length <= 500_000);
+  await writeFile(join(dir, 'reserved-sound.ogg'), result.opus);
+  assert.equal((await decodedSamples('reserved-sound.ogg')).length / 2, result.durationMs * 48);
 });
 
 test('o modo de compatibilidade produz um MP4 quadrado com áudio', async () => {
