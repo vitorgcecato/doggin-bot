@@ -16,8 +16,8 @@ const videoScale = 'min(1,1280/max(ih,ih*dar))';
 const videoFit = `scale=w='max(2,trunc(ih*dar*${videoScale}/2)*2)':h='max(2,trunc(ih*${videoScale}/2)*2)':flags=lanczos,setsar=1`;
 const squareCrop = "crop=w='max(1,min(iw,ih/sar))':h='max(1,min(ih,iw*sar))':exact=1";
 const animationProfiles = [[15, 78], [12, 64], [10, 50], [8, 36], [6, 22], [5, 12]] as const;
-// FPS, qualidade WebP e resolução antes de ampliar para o quadrado de 512 px.
-const longSoundProfiles = [[8, 30, 256], [4, 14, 176], [2, 8, 128]] as const;
+// FPS, qualidade WebP, resolução antes de ampliar e esforço de compressão opcional.
+const longSoundProfiles = [[8, 30, 256], [8, 15, 192, 3], [6, 22, 192], [4, 14, 176], [2, 8, 128]] as const;
 const extendedSoundProfiles = [[3, 18, 144], [2, 7, 80], [1, 8, 80], [0.5, 6, 64]] as const;
 
 export class MediaError extends Error {}
@@ -210,22 +210,22 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     const longSound = soundSeconds > shortSoundSeconds;
     const profiles = soundSeconds > 30 ? extendedSoundProfiles : longSound ? longSoundProfiles : animationProfiles;
     const loopCount = mode === 'native' ? '1' : '0';
-    const encodeAnimation = async (fps: number, quality: number, detail: number | undefined, codec: 'libwebp_anim' | 'libwebp') => {
+    for (const [fps, quality, detail, effort = longSound ? 2 : 4] of profiles) {
       const frames = 'fps=' + fps + (mode === 'native' ? ':start_time=0' : '');
-      await run([
-        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds),
-        '-vf', frames + ',' + stickerCrop(detail),
-        '-c:v', codec, '-compression_level', longSound ? '2' : '4', '-quality', String(quality), '-loop', loopCount, path,
-      ]);
-      return readFile(path, { signal });
-    };
-    for (const [fps, quality, detail] of profiles) {
-      let webp = await encodeAnimation(fps, quality, detail, 'libwebp_anim');
+      const encodeAnimation = async (codec: 'libwebp_anim' | 'libwebp') => {
+        await run([
+          '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds),
+          '-vf', frames + ',' + stickerCrop(detail),
+          '-c:v', codec, '-compression_level', String(effort), '-quality', String(quality), '-loop', loopCount, path,
+        ]);
+        return readFile(path, { signal });
+      };
+      let webp = await encodeAnimation('libwebp_anim');
       if (webp.length > 500_000) continue;
       let timing = webpTiming(webp);
       if (mode === 'native' && timing.durationMs === 0) {
         // libwebp_anim pode condensar uma cena parada em uma imagem estática.
-        webp = await encodeAnimation(fps, quality, detail, 'libwebp');
+        webp = await encodeAnimation('libwebp');
         if (webp.length > 500_000) continue;
         timing = webpTiming(webp);
       }

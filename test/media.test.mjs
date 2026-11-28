@@ -62,11 +62,17 @@ async function probe(name, bytes) {
   return JSON.parse(stdout);
 }
 
-function animationLoops(webp) {
+function* webpChunks(webp) {
   for (let offset = 12; offset + 8 <= webp.length;) {
     const length = webp.readUInt32LE(offset + 4);
-    if (webp.toString('ascii', offset, offset + 4) === 'ANIM') return webp.readUInt16LE(offset + 12);
+    yield { tag: webp.toString('ascii', offset, offset + 4), offset };
     offset += 8 + length + (length % 2);
+  }
+}
+
+function animationLoops(webp) {
+  for (const { tag, offset } of webpChunks(webp)) {
+    if (tag === 'ANIM') return webp.readUInt16LE(offset + 12);
   }
 }
 
@@ -186,6 +192,26 @@ test('uma figurinha sonora de 30 segundos cabe em 500 KB com áudio e animação
     peak = Math.max(peak, Math.abs(samples.readInt16LE(i)));
   }
   assert.ok(peak > 512, 'O tom de teste precisa continuar presente no fim do áudio');
+});
+
+test('uma figurinha sonora usa a compressão intermediária para manter oito quadros por segundo', async () => {
+  const file = join(dir, 'moving-sound.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x160:r=24:d=12.5',
+    '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=12.5',
+    '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-crf', '33', '-c:a', 'aac', '-shortest', file,
+  ], { timeout: 10_000 });
+  const result = await convertMedia(await readFile(file), { mode: 'native' }, readConfig({}));
+  assert.equal(result.kind, 'soundSticker');
+  assert.equal(result.durationMs, 12_500);
+  assert.equal(webpDuration(result.webp), result.durationMs);
+  assert.ok(result.webp.length <= 500_000);
+  const frameTimes = [...webpChunks(result.webp)].filter(({ tag }) => tag === 'ANMF')
+    .map(({ offset }) => result.webp.readUIntLE(offset + 20, 3));
+  assert.equal(frameTimes.length, 100);
+  assert.ok(frameTimes.every(time => time === 125));
+  await writeFile(join(dir, 'moving-sound.ogg'), result.opus);
+  assert.equal((await decodedSamples('moving-sound.ogg')).length / 2, result.durationMs * 48);
 });
 
 test('figurinha longa preenche o quadrado e mantém o áudio até o último quadro mesmo com metadados de cor reservados', async () => {
