@@ -188,7 +188,7 @@ test('uma figurinha sonora de 30 segundos cabe em 500 KB com áudio e animação
   assert.ok(peak > 512, 'O tom de teste precisa continuar presente no fim do áudio');
 });
 
-test('vídeo longo com metadados de cor reservados vira figurinha com o áudio até o último quadro', async () => {
+test('vídeo longo preserva o enquadramento e o áudio até o último quadro, inclusive com metadados de cor reservados', async () => {
   const file = join(dir, 'reserved-color.mp4');
   await exec(config.ffmpeg, [
     '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=12:d=75.25',
@@ -206,16 +206,26 @@ test('vídeo longo com metadados de cor reservados vira figurinha com o áudio a
   assert.equal(webpDuration(result.webp), result.durationMs);
   assert.equal(animationLoops(result.webp), 1);
   assert.ok(result.webp.length <= 500_000);
+  assert.equal(result.webp.toString('ascii', 12, 16), 'VP8X');
+  assert.ok(result.webp[20] & 0x10, 'O quadrado precisa de transparência nas margens');
   await writeFile(join(dir, 'reserved-sound.ogg'), result.opus);
   assert.equal((await decodedSamples('reserved-sound.ogg')).length / 2, result.durationMs * 48);
 });
 
-test('o modo de compatibilidade produz um MP4 quadrado com áudio', async () => {
-  const result = await convertMedia(video, { mode: 'video' }, config);
+test('o MP4 com áudio preserva as dimensões, a taxa de quadros e a duração do vídeo', async () => {
+  const input = join(dir, 'unframed-input.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x160:r=25:d=8',
+    '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=8',
+    '-c:v', 'libx264', '-threads', '1', '-c:a', 'aac', '-shortest', input,
+  ], { timeout: 10_000 });
+  const result = await convertMedia(await readFile(input), { mode: 'video' }, readConfig({}));
   assert.equal(result.kind, 'soundVideo');
   const { streams } = await probe('reaction.mp4', result.video);
   assert.deepEqual(streams.map(stream => stream.codec_name), ['h264', 'aac']);
-  assert.deepEqual([streams[0].width, streams[0].height], [512, 512]);
+  assert.deepEqual([streams[0].width, streams[0].height], [96, 160]);
+  assert.equal(streams[0].avg_frame_rate, '25/1');
+  assert.deepEqual(streams.map(stream => Number(stream.duration)), [8, 8]);
 });
 
 test('som exige faixa de áudio e arquivo inválido gera erro compreensível', async () => {

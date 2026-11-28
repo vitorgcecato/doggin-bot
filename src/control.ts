@@ -142,6 +142,10 @@ export class Control {
       this.bot.setEnabled(body.enabled);
       return send(res, 200, { ok: true, enabled: this.store.isEnabled() });
     }
+    if (action === 'reset-quotas') {
+      this.store.resetDailyQuota(this.config.dayFormat.format(Date.now()));
+      return send(res, 200, { ok: true });
+    }
     if (action === 'groups') {
       if (body.refresh === true) this.groups.refresh();
       return send(res, 200, this.groups.list(this.config.freeGroups));

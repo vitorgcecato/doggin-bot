@@ -11,7 +11,7 @@ import { prepareReply } from './replies.js';
 import type { Plan, Store } from './store.js';
 
 type Media = NonNullable<ReturnType<typeof findMedia>>;
-type Mode = Parameters<typeof convertMedia>[1]['mode'];
+type ConversionRequest = Pick<Parameters<typeof convertMedia>[1], 'mode' | 'crop'>;
 type CommandRequest = {
   chat: string; id: string; group: boolean;
   parsed: NonNullable<ReturnType<typeof parseCommand>>;
@@ -141,7 +141,7 @@ export class Doggin {
           : 'Envie uma mídia com o comando na legenda ou responda a uma mídia.',
         sticker + ' · Figurinha quadrada de foto, GIF ou vídeo',
         labels.sound + ' · Figurinha de vídeo com áudio',
-        labels.sound + ' video · Reação com áudio em MP4',
+        labels.sound + ' video · MP4 com enquadramento original e áudio',
         labels.plan + ' · Seu plano e sua cota',
       ].join('\n'));
       return;
@@ -215,7 +215,7 @@ export class Doggin {
           }
           return;
         }
-        const plan = await this.#convert(socket, incoming, media, mode,
+        const plan = await this.#convert(socket, incoming, media, { mode, crop: parsed.crop },
           { chat, destination, key, activity, access }, { react, reply }, signal);
         if (plan === 'basic' && !testing) await sendText(currentQuota, 'media').catch(() => false);
       },
@@ -270,7 +270,7 @@ export class Doggin {
     socket: WASocket,
     incoming: WAMessage,
     media: Media,
-    mode: Mode,
+    conversion: ConversionRequest,
     target: { chat: string; destination: string; key: string; activity: Activity; access: { free: boolean; mainOnly: boolean } },
     feedback: { reply: (text: string) => Promise<boolean>; react: (text: '⏳' | '✅' | '⚠️') => Promise<boolean> },
     signal: AbortSignal,
@@ -285,7 +285,7 @@ export class Doggin {
     try {
       const bytes = await loadMedia(media, this.config.maxInputBytes, signal);
       const inputType = mediaType(media);
-      const result = await convertMedia(bytes, { mode, preferAudio: inputType === 'video', signal }, this.config);
+      const result = await convertMedia(bytes, { ...conversion, preferAudio: inputType === 'video', signal }, this.config);
       metrics?.record(inputType, activity);
       signal.throwIfAborted();
       if (!this.store.isPending(key)) return;

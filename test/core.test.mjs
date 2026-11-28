@@ -19,8 +19,8 @@ test('permite personalizar prefixo e aliases sem sobreposição', () => {
   assert.deepEqual(parseCommand('.FIGURINHA', config), { command: 'sticker', args: [] });
   assert.deepEqual(parseCommand('.som video', config), { command: 'sound', args: ['video'] });
   assert.equal(parseCommand('!fig', config), undefined);
-  assert.deepEqual(parseCommand('!crop', readConfig({})), { command: 'sticker', args: [] });
-  assert.deepEqual(parseCommand('.crop', config), { command: 'sticker', args: [] });
+  assert.deepEqual(parseCommand('!crop', readConfig({})), { command: 'sticker', args: [], crop: true });
+  assert.deepEqual(parseCommand('.crop', config), { command: 'sticker', args: [], crop: true });
   assert.deepEqual(parseCommand('!crop', readConfig({ DOGGIN_SOUND_COMMAND: 'crop' })), { command: 'sound', args: [] });
   assert.throws(() => readConfig({ DOGGIN_STICKER_COMMAND: 'som' }), /mais de uma definição/);
 });
@@ -29,6 +29,41 @@ test('a data da cota vira à meia-noite de São Paulo', () => {
   const { dayFormat } = readConfig({});
   assert.equal(dayFormat.format(Date.parse('2026-11-27T02:59:59.000Z')), '2026-11-26');
   assert.equal(dayFormat.format(Date.parse('2026-11-27T03:00:00.000Z')), '2026-11-27');
+});
+
+test('o reset restaura as cotas de hoje e preserva o histórico e as reservas em andamento', () => {
+  const store = new Store(':memory:');
+  const first = '5511000000001@s.whatsapp.net';
+  const second = '5511000000002@s.whatsapp.net';
+  const day = '2026-11-27';
+  const previous = '2026-11-26';
+  const sent = (id, user, date) => {
+    assert.equal(store.reserve(id, user, date, 3), 'reserved');
+    assert.equal(store.beginSend(id), 'basic');
+    store.markSent(id, { plan: 'basic', media: 'image', format: 'sticker', at: Date.now() });
+  };
+  try {
+    sent('antes', first, previous);
+    sent('hoje-a', first, day);
+    sent('hoje-b', second, day);
+    assert.equal(store.reserve('na-fila', first, day, 3), 'reserved');
+    assert.equal(store.reserve('enviando', first, day, 3), 'reserved');
+    assert.equal(store.beginSend('enviando'), 'basic');
+    assert.equal(store.reserve('sem-vaga', first, day, 3), 'quota');
+
+    store.resetDailyQuota(day);
+    assert.equal(store.used(first, day), 2);
+    assert.equal(store.used(second, day), 0);
+    assert.equal(store.used(first, previous), 1);
+    assert.equal(store.history(second)[0].format, 'sticker');
+    assert.equal(store.reserve('hoje-b', second, day, 3), 'duplicate');
+    assert.equal(store.reserve('nova-vaga', first, day, 3), 'reserved');
+    assert.equal(store.beginSend('na-fila'), 'basic');
+    store.markSent('enviando');
+    assert.equal(store.used(first, day), 3);
+  } finally {
+    store.close();
+  }
 });
 
 test('a cota reserva três pedidos, devolve falhas e guarda a confirmação', async () => {

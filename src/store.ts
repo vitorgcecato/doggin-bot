@@ -358,6 +358,10 @@ export class Store {
     return Number(row?.total ?? 0);
   }
 
+  resetDailyQuota(day: string) {
+    this.#db.prepare("UPDATE requests SET counts = 0 WHERE day = ? AND counts = 1 AND state = 'sent'").run(day);
+  }
+
   reserve(id: string, user: string, day: string, quota: number, now = Date.now()) {
     return this.#transaction(() => {
       if (!this.canSend(user)) return 'disabled';

@@ -8,14 +8,17 @@ import type { Config, SoundMode } from './config.js';
 const exec = promisify(execFile);
 const size = 512;
 const audioSampleRate = 48_000;
+const maxVideoBytes = 16_000_000;
 const formats = 'png_pipe,apng,jpeg_pipe,webp_pipe,gif,mov,matroska,webm';
 const safeInput = ['-protocol_whitelist', 'file,pipe', '-format_whitelist', formats, '-max_alloc', '268435456'];
-const videoFit = 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1';
+const videoScale = 'min(1,1280/max(ih,ih*dar))';
+const videoFit = `scale=w='max(2,trunc(ih*dar*${videoScale}/2)*2)':h='max(2,trunc(ih*${videoScale}/2)*2)':flags=lanczos,setsar=1`;
 const squareCrop = "crop=w='max(1,min(iw,ih/sar))':h='max(1,min(ih,iw*sar))':exact=1";
 const animationProfiles = [[15, 78], [12, 64], [10, 50], [8, 36], [6, 22], [5, 12]] as const;
 // FPS, qualidade WebP e resolução antes de ampliar para o quadrado de 512 px.
 const longSoundProfiles = [[8, 30, 256], [4, 14, 176], [2, 8, 128]] as const;
 const extendedSoundProfiles = [[3, 18, 144], [2, 7, 80], [1, 8, 80], [0.5, 6, 64]] as const;
+const fittedSoundProfiles = [[5, 16, 224], [3, 4, 160], [3, 4, 128], [2, 6, 104], [1, 6, 80], [0.5, 6, 64]] as const;
 
 export class MediaError extends Error {}
 
@@ -25,9 +28,10 @@ export type Result =
   | { kind: 'soundVideo'; video: Buffer };
 
 type Tools = Pick<Config, 'ffmpeg' | 'ffprobe' | 'maxInputBytes' | 'maxSeconds' | 'soundMaxSeconds'>;
-type Conversion = { mode: 'sticker' | SoundMode; preferAudio?: boolean; signal?: AbortSignal };
+type Conversion = { mode: 'sticker' | SoundMode; preferAudio?: boolean; crop?: boolean; signal?: AbortSignal };
 type Stream = {
   codec_type: string; codec_name?: string; width?: number; height?: number; duration?: string;
+  pix_fmt?: string;
   color_space?: string; color_primaries?: string; color_transfer?: string; disposition?: { attached_pic?: number };
 };
 type Probe = {
@@ -39,6 +43,13 @@ function stickerCrop(detail = size) {
   const resize = detail === size ? `scale=${size}:${size}:flags=lanczos`
     : `scale=${detail}:${detail}:flags=area,scale=${size}:${size}:flags=bilinear`;
   return `${squareCrop},${resize},format=rgba,setsar=1`;
+}
+
+function fitSquare(detail = size) {
+  const fit = (edge: number, flags: string) =>
+    `scale=w='max(2,trunc(min(${edge},${edge}*dar)/2)*2)':h='max(2,trunc(min(${edge},${edge}/dar)/2)*2)':flags=${flags},setsar=1`;
+  return [fit(detail, 'area'), fit(size, 'bilinear'), 'format=yuva420p',
+    `pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=black@0`].join(',');
 }
 
 function durationInSeconds(value?: string) {
@@ -80,15 +91,20 @@ async function probe(input: string, config: Tools, signal: AbortSignal) {
     throw new MediaError('Não consegui abrir a mídia. Envie uma foto, GIF ou vídeo MP4.');
   }
   const picture = info.streams?.find(stream => stream.codec_type === 'video' && !stream.disposition?.attached_pic);
+  const audioStream = info.streams?.find(stream => stream.codec_type === 'audio');
   const pixels = (picture?.width ?? 0) * (picture?.height ?? 0);
   if (pixels < 1 || pixels > 4096 * 4096) {
     throw new MediaError('Envie uma imagem ou vídeo com até 16 megapixels por quadro.');
   }
   const staticImage = ['png_pipe', 'jpeg_pipe', 'webp_pipe'].includes(info.format?.format_name ?? '');
   const videoSeconds = durationInSeconds(picture?.duration);
+  const audioSeconds = durationInSeconds(audioStream?.duration);
+  const canCopyVideo = picture?.codec_name === 'h264' && picture.pix_fmt === 'yuv420p' && audioStream?.codec_name === 'aac'
+    && videoSeconds !== undefined && audioSeconds !== undefined && Math.abs(videoSeconds - audioSeconds) <= 0.05;
   return {
     staticImage,
-    audio: info.streams?.some(stream => stream.codec_type === 'audio') ?? false,
+    audio: Boolean(audioStream),
+    canCopyVideo,
     videoSeconds,
     estimatedSeconds: videoSeconds ?? durationInSeconds(info.format?.duration),
     colorRepair: colorMetadataRepair(picture),
@@ -136,10 +152,9 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
   try {
     let source = join(temp, 'input');
     await writeFile(source, input, { mode: 0o600, signal });
-    const { staticImage, audio, videoSeconds, estimatedSeconds, colorRepair } = await probe(source, config, signal);
+    const { staticImage, audio, canCopyVideo, videoSeconds, estimatedSeconds, colorRepair } = await probe(source, config, signal);
     const mode = request.mode === 'sticker' && request.preferAudio && !staticImage && audio ? 'native' : request.mode;
-    const maximum = mode === 'native' ? config.soundMaxSeconds : config.maxSeconds;
-    const seconds = mode === 'video' ? Math.min(maximum, 5) : maximum;
+    const seconds = mode === 'sticker' ? config.maxSeconds : config.soundMaxSeconds;
     const run = async (args: string[]) => {
       try {
         await exec(config.ffmpeg, [
@@ -162,12 +177,24 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     }
     if (mode === 'video') {
       const path = join(temp, 'reaction.mp4');
+      const clipSeconds = Math.min(seconds, estimatedSeconds ?? seconds);
+      const streams = ['-map', '0:V:0', '-map', '0:a:0', '-sn', '-dn'];
+      if (canCopyVideo && videoSeconds !== undefined && videoSeconds <= seconds && input.length <= maxVideoBytes) {
+        await run([...streams, '-c', 'copy', '-movflags', '+faststart', path]);
+        const video = await readFile(path, { signal });
+        if (video.length <= maxVideoBytes) return { kind: 'soundVideo', video };
+      }
+      const audioRate = 128;
+      const bitrate = Math.min(8000, Math.floor((maxVideoBytes - 1_000_000) * 8 / (1000 * clipSeconds)) - audioRate);
       await run([
-        '-map', '0:V:0', '-map', '0:a:0', '-sn', '-dn', '-t', String(seconds),
-        '-vf', 'fps=24,' + videoFit, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '2',
-        '-preset', 'veryfast', '-crf', '25', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', path,
+        ...streams, '-t', String(clipSeconds), '-shortest', '-vf', videoFit, '-fps_mode', 'vfr',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '2', '-preset', 'veryfast', '-crf', '20',
+        '-maxrate', bitrate + 'k', '-bufsize', bitrate + 'k',
+        '-af', 'apad', '-c:a', 'aac', '-b:a', audioRate + 'k', '-movflags', '+faststart', path,
       ]);
-      return { kind: 'soundVideo', video: await readFile(path, { signal }) };
+      const video = await readFile(path, { signal });
+      if (video.length > maxVideoBytes) throw new MediaError('O MP4 ficou grande demais. Tente um trecho mais curto.');
+      return { kind: 'soundVideo', video };
     }
 
     const path = join(temp, 'sticker.webp');
@@ -185,13 +212,18 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
 
     const soundSeconds = mode === 'native' ? Math.min(seconds, estimatedSeconds ?? seconds) : 0;
     const longSound = soundSeconds > 10;
-    const profiles = soundSeconds > 30 ? extendedSoundProfiles : longSound ? longSoundProfiles : animationProfiles;
+    const extended = soundSeconds > 30;
+    const retainFrame = extended && !request.crop;
+    const extendedProfiles = retainFrame ? fittedSoundProfiles : extendedSoundProfiles;
+    const profiles = extended ? extendedProfiles : longSound ? longSoundProfiles : animationProfiles;
+    const compressionLevel = retainFrame ? '3' : longSound ? '2' : '4';
     const loopCount = mode === 'native' ? '1' : '0';
     const encodeAnimation = async (fps: number, quality: number, detail: number | undefined, codec: 'libwebp_anim' | 'libwebp') => {
       const frames = 'fps=' + fps + (mode === 'native' ? ':start_time=0' : '');
       await run([
-        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds), '-vf', frames + ',' + stickerCrop(detail),
-        '-c:v', codec, '-compression_level', longSound ? '2' : '4', '-quality', String(quality), '-loop', loopCount, path,
+        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds),
+        '-vf', frames + ',' + (retainFrame ? fitSquare(detail) : stickerCrop(detail)),
+        '-c:v', codec, '-compression_level', compressionLevel, '-quality', String(quality), '-loop', loopCount, path,
       ]);
       return readFile(path, { signal });
     };
