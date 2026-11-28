@@ -26,6 +26,6 @@ ENV NODE_ENV=production
 COPY --from=build --chown=node:node /app/package.json ./
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --from=production-deps --chown=node:node /app/node_modules ./node_modules
-RUN mkdir /app/data && chown node:node /app/data
+RUN mkdir /app/data /app/metrics /app/control && chown node:node /app/data /app/metrics /app/control
 USER node
 CMD ["node", "dist/main.js"]

@@ -12,7 +12,11 @@ import pino from 'pino';
 import qr from 'qrcode-terminal';
 import { Doggin } from './bot.js';
 import { readConfig } from './config.js';
+import { Control } from './control.js';
+import { Groups } from './groups.js';
 import { checkMediaTools } from './media.js';
+import { transportStatus } from './messages.js';
+import { Metrics } from './metrics.js';
 import { lockSession, Store } from './store.js';
 
 const terminalReasons = new Set([
@@ -21,17 +25,14 @@ const terminalReasons = new Set([
 ]);
 const maxConnectionFailures = 6;
 
-function statusCode(error: Error | undefined) {
-  const value = (error as { output?: { statusCode?: unknown } } | undefined)?.output?.statusCode;
-  return typeof value === 'number' ? value : undefined;
-}
-
 async function runConnection(
   socket: WASocket,
   bot: Doggin,
   saveCreds: () => Promise<void>,
   stop: AbortSignal,
   trace: (message: string) => void,
+  control?: Control,
+  groups?: Groups,
 ) {
   const active = new AbortController();
   let connectedAt: number | undefined;
@@ -48,17 +49,20 @@ async function runConnection(
     }
     if (update.qr) {
       showedQr = true;
+      control?.setQr(update.qr);
       trace('Escaneie o QR em WhatsApp > Aparelhos conectados.');
       qr.generate(update.qr, { small: true });
     }
     if (update.connection === 'open') {
       connectedAt = performance.now();
+      groups?.connect(socket);
+      control?.setConnection('connected');
       trace('Doggin conectado.');
     }
     if (update.connection === 'close') {
       closed = true;
       active.abort();
-      finished.resolve(statusCode(update.lastDisconnect?.error));
+      finished.resolve(transportStatus(update.lastDisconnect?.error));
     }
   };
   const onMessages = ({ messages, type }: BaileysEventMap['messages.upsert']) => {
@@ -72,6 +76,15 @@ async function runConnection(
   const onCreds = () => {
     saves = saves.then(saveCreds).catch(() => console.error('O Doggin não conseguiu salvar a sessão.'));
   };
+  const groupError = () => {
+    if (!active.signal.aborted) console.error('O Doggin não conseguiu registrar uma alteração de grupo.');
+  };
+  const onParticipants = (update: BaileysEventMap['group-participants.update']) => {
+    void groups?.onParticipants(socket, update, active.signal).catch(groupError);
+  };
+  const onGroupsCreated = (created: BaileysEventMap['groups.upsert']) => {
+    for (const group of created) void groups?.onCreated(socket, group, active.signal).catch(groupError);
+  };
   const onStop = () => {
     active.abort();
     finished.resolve(undefined);
@@ -80,17 +93,27 @@ async function runConnection(
   socket.ev.on('connection.update', onUpdate);
   socket.ev.on('messages.upsert', onMessages);
   socket.ev.on('creds.update', onCreds);
+  socket.ev.on('group-participants.update', onParticipants);
+  socket.ev.on('groups.upsert', onGroupsCreated);
   stop.addEventListener('abort', onStop, { once: true });
   if (stop.aborted) onStop();
   try {
     const code = await finished.promise;
-    return { code, showedQr, stable: connectedAt !== undefined && performance.now() - connectedAt >= 60_000 };
+    return {
+      code,
+      showedQr: showedQr && connectedAt === undefined,
+      stable: connectedAt !== undefined && performance.now() - connectedAt >= 60_000,
+    };
   } finally {
     active.abort();
+    groups?.disconnect(socket);
+    control?.setConnection('disconnected');
     stop.removeEventListener('abort', onStop);
     socket.ev.off('connection.update', onUpdate);
     socket.ev.off('messages.upsert', onMessages);
     socket.ev.off('creds.update', onCreds);
+    socket.ev.off('group-participants.update', onParticipants);
+    socket.ev.off('groups.upsert', onGroupsCreated);
     if (!closed) await socket.end(undefined);
     await saves;
     await bot.idle();
@@ -119,12 +142,23 @@ async function main() {
 
 async function startBot(config: ReturnType<typeof readConfig>, session: string, stop: AbortSignal) {
   const store = new Store(join(config.dataDir, 'doggin.sqlite'));
-  const bot = new Doggin(config, store);
+  let activity: Metrics | undefined;
+  if (config.mode === 'production' && config.metricsDb) {
+    try {
+      activity = new Metrics(config.metricsDb, join(config.dataDir, 'metrics.key'));
+    } catch {
+      console.error('Não consegui abrir o banco de métricas. O bot pode continuar atendendo.');
+    }
+  }
+  const bot = new Doggin(config, store, activity);
+  const groups = config.mode === 'production' ? new Groups(store) : undefined;
+  const control = groups && config.controlSocket ? new Control(config, store, bot, groups) : undefined;
   const metrics = setInterval(() => console.log('Filas do Doggin', JSON.stringify(bot.status())), 60_000);
   metrics.unref();
   const cleanup = setInterval(() => {
     try {
       store.pruneRequests();
+      activity?.prune();
     } catch {
       console.error('Não consegui limpar o histórico antigo de pedidos.');
     }
@@ -132,6 +166,8 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
   cleanup.unref();
   try {
     store.recover();
+    if (control && config.controlSocket) await control.start(config.controlSocket);
+    activity?.prune();
     const auth = await useMultiFileAuthState(session);
     const logger = pino({ level: 'silent' });
     let failures = 0;
@@ -139,6 +175,7 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
       console.log('Modo de teste. Use ' + config.labels.sticker + ' ou ' + config.labels.sound + ' na conversa com você mesmo.');
     }
     while (!stop.aborted) {
+      control?.setConnection('connecting');
       const socket = makeWASocket({
         auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, logger) },
         browser: Browsers.ubuntu('Chrome'),
@@ -148,18 +185,29 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
         shouldSyncHistoryMessage: () => false,
         connectTimeoutMs: 20_000,
         defaultQueryTimeoutMs: 20_000,
+        ...(control ? { qrTimeout: 30_000 } : {}),
       });
-      const { code, showedQr, stable } = await runConnection(socket, bot, auth.saveCreds, stop, console.log);
+      const { code, showedQr, stable } = await runConnection(socket, bot, auth.saveCreds, stop, console.log, control, groups);
       if (stop.aborted) break;
       if (code === 'restricted') {
+        store.setPaused(true);
         console.error('O WhatsApp sinalizou uma restrição na conta. O Doggin encerrou os envios.');
         break;
       }
       if (code !== undefined && terminalReasons.has(code)) {
+        if (code === DisconnectReason.forbidden || code === 429) store.setPaused(true);
         console.error('O WhatsApp encerrou a sessão (' + code + '). Confira os aparelhos vinculados e reinicie o Doggin.');
         break;
       }
       if (showedQr && code === DisconnectReason.timedOut) {
+        if (control) {
+          console.log('O QR expirou. Abra o painel local para gerar outro código.');
+          if (await control.waitForPairing(stop)) {
+            failures = 0;
+            continue;
+          }
+          break;
+        }
         console.error('O tempo do QR acabou. Reinicie o Doggin quando estiver pronto para vincular.');
         break;
       }
@@ -180,6 +228,8 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
     clearInterval(metrics);
     clearInterval(cleanup);
     await bot.idle();
+    await control?.close();
+    activity?.close();
     store.close();
   }
 }

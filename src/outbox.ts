@@ -27,7 +27,7 @@ export class Outbox {
     return this.#queue.idle();
   }
 
-  async send(chat: string, kind: 'text' | 'media', signal: AbortSignal, deliver: () => Promise<void>) {
+  async send(chat: string, kind: 'text' | 'media', signal: AbortSignal, deliver: () => Promise<boolean | void>) {
     const text = kind === 'text';
     if (signal.aborted || (text && (this.#textChats.has(chat) || this.#textChats.size >= this.config.textQueueSize))) {
       this.#discarded += 1;
@@ -64,7 +64,7 @@ export class Outbox {
     }
   }
 
-  async #deliver(chat: string, signal: AbortSignal, deadline: number, send: () => Promise<void>) {
+  async #deliver(chat: string, signal: AbortSignal, deadline: number, send: () => Promise<boolean | void>) {
     const ready = Math.max(this.#nextSend, this.#chatReady.get(chat) ?? 0);
     if (ready >= deadline || signal.aborted) return false;
 
@@ -80,7 +80,6 @@ export class Outbox {
     }
     this.#chatReady.set(chat, now + this.config.chatIntervalMs);
     this.#nextSend = now + this.config.sendIntervalMs;
-    await send();
-    return true;
+    return (await send()) !== false;
   }
 }

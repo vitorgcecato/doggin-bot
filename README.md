@@ -39,15 +39,15 @@ Escaneie o QR e use a conversa consigo mesmo. Nesse teste a sessão e o SQLite f
 
 | Comando padrão | O que faz |
 | --- | --- |
-| `!fig` ou `!sticker` | Cria uma figurinha de foto, GIF ou vídeo |
+| `!fig` ou `!sticker` | Cria uma figurinha de foto, GIF ou vídeo, incluindo a faixa de áudio quando o vídeo tiver uma |
 | `!som` | Usa o som do vídeo na figurinha animada |
 | `!som video` | Envia um MP4 quadrado com áudio |
 | `!ajuda` | Mostra os comandos configurados |
 | `!plano` | Consulta o plano e a cota disponível |
-| `!plano id` | Mostra o ID da própria conta na conversa privada para ativar o Plus |
-| `!grupo id` | Mostra o ID do grupo atual |
-| `!grupo ativar` | Ativa o bot naquele grupo pela conta Plus |
-| `!grupo desativar` | Permite à conta que ativou o bot desativá-lo naquele grupo |
+| `!plano id` | Mostra o ID da própria conta na conversa privada para administração do plano |
+| `!grupo id` | Mostra o ID do grupo habilitado |
+| `!grupo ativar` | Reativa o bot pela conta autorizada que o adicionou |
+| `!grupo desativar` | Desativa o bot pela conta que liberou o grupo |
 
 Altere os nomes e o prefixo no `.env`, depois reinicie o bot. O primeiro nome é usado nas respostas de ajuda. Os outros nomes funcionam como aliases.
 
@@ -59,21 +59,41 @@ DOGGIN_SOUND_COMMAND=audio,som
 
 Com esse exemplo, `.st` e `.figurinha` criam figurinhas comuns, e `.audio` e `.som` criam figurinhas sonoras.
 
-## Free e Plus
+## Banco local e planos
 
-O Free permite **3 figurinhas por pessoa por dia**, no fuso de São Paulo por padrão. Adicione o Doggin ao grupo da comunidade, rode `!grupo id` e coloque o ID em `DOGGIN_FREE_GROUPS`. Separe os IDs por vírgula para habilitar mais de um grupo.
+O bot usa `data/doggin.sqlite` no volume `doggin-data` do Latitude. Esse banco guarda os planos, vínculos de identidade do WhatsApp, grupos, bloqueios e reservas de cota. A API consulta o banco separado de métricas com contagens de uso.
 
-O Plus libera figurinhas ilimitadas, criação no privado e ativação em grupos aos quais o Doggin já foi adicionado. Nos grupos ativados por assinantes, cada participante usa a cota do próprio plano. O grupo perde a ativação ao expirar o Plus da conta que o habilitou.
+| Plano | Acesso |
+| --- | --- |
+| Básico | 3 figurinhas por pessoa por dia, nos grupos habilitados. A cota vira à meia-noite no fuso configurado, São Paulo por padrão. |
+| Plus | Figurinhas ilimitadas nos grupos habilitados e na conversa privada. |
+| Pro | Benefícios do Plus e acesso nos grupos em que o assinante adiciona o Doggin. |
 
-A ativação do Plus é feita pelo operador, com o terminal no mesmo servidor do bot. Substitua o número de exemplo pelo número com DDI ou pelo ID obtido com `!plano id`.
+Na seção **Grupos** do painel, escolha o grupo principal e informe o seu número de administrador. Fotos, GIFs e vídeos enviados ao grupo principal viram figurinhas automaticamente. Cada participante usa a própria cota. Os grupos definidos em `DOGGIN_FREE_GROUPS` também aceitam os comandos. O comando `!grupo id` mostra o ID em um grupo liberado.
 
-```sh
-npm run plus -- liberar 5511000000000 30
-npm run plus -- consultar 5511000000000
-npm run plus -- revogar 5511000000000
-```
+Vídeos com faixa de áudio geram figurinhas sonoras por padrão. Vídeos sem faixa de áudio e GIFs geram figurinhas animadas.
 
-Uma nova liberação soma os dias à validade vigente. O comando modifica o acesso local. A cobrança automática fica para uma integração futura.
+O Doggin fica em silêncio no privado do Básico e em grupos sem acesso, inclusive para comandos de ajuda e consulta de plano. Ao ser adicionado a outro grupo, ele registra quem o adicionou e verifica se é o administrador ou se tem Pro ativo. A permissão é conferida antes do envio. Números bloqueados ficam sem resposta no privado e nos grupos.
+
+A primeira abertura do SQLite aplica a migração. Os grupos ativados pelo Plus antigo mantêm o acesso até a validade registrada na migração. A identificação de quem adicionou o bot começa com os eventos de entrada. Grupos anteriores sem registro aparecem na lista para que o administrador possa escolher o principal.
+
+## Administração no Latitude
+
+Use `docker compose exec bot node dist/admin.js` seguido de um dos comandos abaixo. Para rodar fora do Docker, use `npm run admin --`. Use o número com DDI ou o identificador obtido com `!plano id`.
+
+Se o bot tiver encerrado após uma restrição, use `docker compose run --rm --no-deps bot node dist/admin.js status` para consultar a pausa no mesmo volume. Depois de resolver a restrição no WhatsApp, substitua `status` por `retomar` e inicie o bot pelo Compose.
+
+| Comando | Ação |
+| --- | --- |
+| `plano NUMERO plus 30` ou `plano NUMERO pro 30` | Libera acesso por 30 dias. Renovações do mesmo plano somam dias à validade vigente. Trocas começam com o prazo informado. |
+| `plano NUMERO basico` | Volta ao Básico. |
+| `consultar NUMERO` | Mostra plano, validade, saldo no Básico e bloqueio, quando houver. |
+| `assinantes`, `assinantes plus`, `assinantes pro` | Mostra totais por plano e a lista local de acessos pagos ativos. |
+| `bloquear NUMERO MOTIVO` e `desbloquear NUMERO` | Controla o acesso por número. O bloqueio também cancela os pedidos pendentes daquele usuário. |
+| `historico NUMERO` | Mostra até 20 envios recentes, com data, plano, tipo da mídia e formato. Registros anteriores à migração têm os campos novos em branco. |
+| `status`, `pausar`, `retomar` | Consulta ou altera a pausa persistente da fila de envio. |
+
+Os comandos de plano concedem acesso local. A integração com o Mercado Pago será responsável pela cobrança e pela renovação automática. Os comandos antigos `npm run plus -- liberar`, `consultar` e `revogar` continuam disponíveis.
 
 ## Conversão e compatibilidade
 
@@ -81,15 +101,21 @@ PNG, JPEG, WebP estático, GIF e vídeos MP4, MOV e WebM podem ser enviados como
 
 O modo `native` usa o formato de figurinha sonora sobre o Baileys. A reprodução depende da versão do WhatsApp do destinatário. Para enviar som em MP4 por padrão, defina `DOGGIN_SOUND_MODE=video`, ou use `!som video` em um pedido específico.
 
-## VPS com Docker Compose
+## Servidor local com Docker Compose
+
+Execute na pasta `doggin-bot`, com `doggin-api` ao lado. Com o Docker iniciado no Latitude, rode `python3 conectar-whatsapp.py` no Linux ou `py conectar-whatsapp.py` no Windows. O iniciador reaproveita o projeto do volume `doggin-data` quando encontra uma instalação, recompila os serviços e abre os logs do bot para você ver o QR. Se houver mais de um projeto, use `--projeto NOME` com o nome da sessão desejada.
+
+No celular, abra **WhatsApp → Aparelhos conectados → Conectar um aparelho**. Escaneie o QR quando o terminal pedir. Aguarde `Doggin conectado.` e pressione Ctrl+C para voltar ao terminal. O bot e a API continuam em segundo plano.
+
+Para executar as etapas pelo Docker diretamente, use o mesmo nome de projeto da instalação anterior.
 
 ```sh
-cp .env.example .env
-docker compose up -d --build
-docker compose logs -f bot
+test -f .env || cp .env.example .env
+docker compose -f compose.yaml -f compose.server.yaml up -d --build bot api
+docker compose -f compose.yaml -f compose.server.yaml ps
 ```
 
-Mantenha `DOGGIN_DATA_DIR=./data` para usar o volume `doggin-data`. O QR aparece no terminal de logs. Depois de editar o `.env`, rode `docker compose up -d` para aplicar a configuração. No contêiner, a liberação manual usa `docker compose exec bot node dist/admin.js liberar 5511000000000 30`.
+Mantenha `DOGGIN_DATA_DIR=./data` para usar o volume `doggin-data`. Caso o WhatsApp peça vínculo, o QR aparece nos logs de `docker compose logs -f bot`. Para validar a API no Latitude, consulte `http://127.0.0.1:8787/healthz`.
 
 ## Filas e capacidade
 
@@ -99,18 +125,19 @@ O bot responde a comandos recebidos. A fila de conversão limita os pedidos em m
 | --- | ---: | --- |
 | `DOGGIN_WORKERS` | 1 | Conversões em andamento, até a entrega do resultado |
 | `DOGGIN_QUEUE_SIZE` | 10 | Conversões aguardando uma vaga |
+| `DOGGIN_CHAT_QUEUE_SIZE` | 4 | Conversões em andamento ou em espera por conversa |
 | `DOGGIN_QUEUE_WAIT_SECONDS` | 45 | Prazo para iniciar cada etapa depois de entrar na fila |
 | `DOGGIN_SEND_INTERVAL_MS` | 1500 | Intervalo mínimo entre tentativas de envio do número |
 | `DOGGIN_CHAT_INTERVAL_MS` | 3000 | Intervalo mínimo entre tentativas na mesma conversa |
 | `DOGGIN_TEXT_QUEUE_SIZE` | 6 | Respostas de texto pendentes ou em envio |
 
-Quando a fila enche, pedidos excedentes são descartados e avisos usam a mesma fila de saída. Desconexões cancelam o trabalho pendente. O SQLite preserva os IDs dos pedidos que já iniciaram o envio por sete dias para impedir reenvios ao receber o mesmo comando. A fila guarda os metadados em memória e baixa a mídia assim que um worker está disponível. Ao reiniciar, o bot libera cotas dos pedidos que ficaram pendentes.
+Quando a fila enche, pedidos excedentes são recusados e avisos usam a mesma fila de saída. Pedidos cancelados antes do envio devolvem a cota. A pausa cancela as figurinhas pendentes e permanece após reinícios. Se um envio já foi iniciado e o resultado ficou incerto, o bot mantém o pedido para evitar duplicação. O histórico operacional dura sete dias e guarda metadados, como tipo da mídia e resultado. O conteúdo da mídia é usado temporariamente na conversão.
 
 O log `Filas do Doggin` registra a ocupação, a saturação, os descartes e as falhas a cada minuto, sem IDs de clientes. Se a fila de conversão lotar com CPU disponível e saída livre, aumente `DOGGIN_WORKERS` gradualmente. Se a saída estiver acumulando, aumentar os workers só aumenta a espera. Meça com a proporção real de fotos, GIFs e vídeos antes de abrir o acesso para muita gente.
 
 Mantenha um processo de conexão e envio para a sessão. Quando um servidor virar o gargalo de conversão, a evolução é mover a conversão para workers separados com uma fila durável, como Redis com BullMQ. Use o ID da mensagem como chave de deduplicação, expire os trabalhos e arquivos temporários e preserve um único remetente com limite global por sessão. Retente apenas falhas transitórias de conversão e preparação com atraso progressivo. Se o envio já começou e a confirmação ficou incerta, preserve o estado para investigação.
 
-O controle de ritmo reduz rajadas. Bloqueios e restrições do WhatsApp fazem o bot parar, e falhas transitórias de conexão têm tentativas limitadas. Os intervalos acima são parâmetros internos do Doggin. O vínculo via Baileys usa um cliente não oficial e pode ser restringido pelo WhatsApp mesmo com esses controles. Para operação comercial, avalie a API oficial da Meta e valide a compatibilidade das figurinhas sonoras e dos grupos antes de migrar. [Baileys](https://github.com/WhiskeySockets/Baileys) · [Política do WhatsApp Business](https://business.whatsapp.com/policy?lang=pt_BR)
+O controle de ritmo reduz rajadas. Se o WhatsApp sinalizar restrição na conta ou retornar um limite 429 no envio, o Doggin pausa a saída para revisão. Confira a situação da conta antes de usar `retomar`. Falhas transitórias de conexão têm tentativas limitadas. Os intervalos acima são parâmetros internos do Doggin. O vínculo via Baileys usa um cliente não oficial e pode sofrer restrições do WhatsApp mesmo com esses controles. [Baileys](https://github.com/WhiskeySockets/Baileys) · [Política do WhatsApp Business](https://business.whatsapp.com/policy?lang=pt_BR)
 
 A Evolution API pode concentrar a gestão de sessões e eventos. Com o conector `WHATSAPP-BAILEYS`, continua usando o WhatsApp Web pelo Baileys. O Doggin usa um formato específico para anexar áudio à figurinha. Antes de trocar o transporte, valide foto, animação, áudio nativo e grupos com números de teste. [Evolution API](https://github.com/evolution-foundation/evolution-api)
 

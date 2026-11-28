@@ -2,14 +2,16 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { proto } from '@whiskeysockets/baileys';
 import { readConfig, parseCommand } from '../dist/config.js';
 import { Store, lockSession } from '../dist/store.js';
 import { Queue } from '../dist/queue.js';
 import { Outbox } from '../dist/outbox.js';
-import { findMedia, messageText, loadMedia } from '../dist/messages.js';
+import { findMedia, mediaReactionKey, messageText, loadMedia } from '../dist/messages.js';
 import { attachAudio } from '../dist/sound.js';
+import { Groups } from '../dist/groups.js';
 
 test('permite personalizar prefixo e aliases sem sobreposição', () => {
   const config = readConfig({ DOGGIN_PREFIX: '.', DOGGIN_STICKER_COMMAND: 'st,figurinha' });
@@ -58,29 +60,216 @@ test('a cota reserva três pedidos, devolve falhas e guarda a confirmação', as
   }
 });
 
-test('o Plus cobre o mesmo usuário via LID e o grupo perde acesso na expiração', () => {
+test('Plus e Pro cobrem o mesmo usuário via LID e novas ativações exigem Pro', () => {
   const store = new Store(':memory:');
   try {
     const phone = '5511000000000@s.whatsapp.net';
     const lid = '1234@lid';
     const group = '123@g.us';
     const now = Date.now();
-    assert.equal(store.activateGroup(group, lid, now), 'requires_plus');
+    assert.equal(store.activateGroup(group, lid, now), 'requires_pro');
     store.rememberIdentity(lid, phone);
-    const expiry = store.grantPlus(phone, 1, now);
-    assert.equal(store.plusUntil(lid), expiry);
-    assert.equal(store.activateGroup(group, lid, now), 'activated');
+    const plusExpiry = store.grantPlus(phone, 1, now);
+    assert.equal(store.plusUntil(lid), plusExpiry);
+    assert.equal(store.activateGroup(group, phone, now), 'requires_pro');
+    store.noteGroupAddition(group, lid);
+    assert.equal(store.groupIsActive(group, now), false);
+    const expiry = store.grantPlan(lid, 'pro', 1, now);
+    assert.deepEqual({ ...store.planFor(phone, now) }, { name: 'pro', expiresMs: expiry });
+    assert.deepEqual(store.subscribers(now).map(row => ({ ...row })), [
+      { user: phone, plan: 'pro', expiresMs: expiry },
+    ]);
+    assert.equal(store.activateGroup('456@g.us', lid, now), 'disabled');
+    assert.equal(store.groupIsActive(group, now), true);
     assert.equal(store.activateGroup(group, phone, now), 'active');
+    assert.equal(store.deactivateGroup(group, phone), true);
+    store.noteGroupAddition(group, phone);
+    assert.equal(store.groupIsActive(group, now), false);
+    assert.equal(store.activateGroup(group, lid, now), 'activated');
     assert.equal(store.groupIsActive(group, expiry), false);
     for (let request = 0; request < 5; request += 1) {
       assert.equal(store.reserve(String(request), lid, '2026-11-26', 3, now), 'reserved');
     }
     assert.equal(store.used(phone, '2026-11-26'), 0);
-    store.revokePlus(lid);
+    store.revokePlan(phone);
+    assert.equal(store.planFor(lid, now).name, 'basic');
     assert.equal(store.groupIsActive(group, now), false);
   } finally {
     store.close();
   }
+});
+
+test('registra quem adicionou o bot e usa somente o grupo escolhido ou um responsável habilitado', async () => {
+  const store = new Store(':memory:');
+  const groups = new Groups(store);
+  const mainGroup = '123@g.us';
+  const secondary = '456@g.us';
+  const oldGroup = '789@g.us';
+  const me = { id: '5511999999999:7@s.whatsapp.net', lid: '5000@lid' };
+  const admin = '5511000000001@s.whatsapp.net';
+  const pro = '5511000000002@s.whatsapp.net';
+  const basic = '5511000000003@s.whatsapp.net';
+  const signal = new AbortController().signal;
+  const socket = {
+    user: me,
+    groupFetchAllParticipating: async () => ({
+      [mainGroup]: { id: mainGroup, subject: 'Principal' },
+      [secondary]: { id: secondary, subject: 'Secundário' },
+      [oldGroup]: { id: oldGroup, subject: 'Antigo', owner: pro },
+    }),
+    signalRepository: { lidMapping: { getPNForLID: async () => admin } },
+  };
+  const event = (id, action, author, participants = [{ id: me.lid }]) =>
+    groups.onParticipants(socket, { id, action, author, participants }, signal);
+  try {
+    store.setGroupSettings({ mainGroup, admin });
+    store.grantPlan(pro, 'pro', 30);
+    groups.connect(socket);
+    await Promise.resolve();
+    assert.equal(groups.list(new Set()).status, 'ready');
+    assert.equal(groups.has(mainGroup), true);
+    assert.equal(store.groupIsActive(mainGroup), true);
+    assert.equal(store.groupIsActive(oldGroup), false);
+
+    await event(secondary, 'add', pro, [{ id: basic }]);
+    assert.equal(store.groupAdder(secondary), null);
+    await event(secondary, 'add', basic);
+    assert.deepEqual(store.groupAdder(secondary), { user: basic, role: 'basic' });
+    assert.equal(store.groupIsActive(secondary), false);
+    assert.equal(store.activateGroup(secondary, pro), 'disabled');
+    await event(secondary, 'remove', basic);
+    await event(secondary, 'add', pro);
+    assert.equal(store.groupIsActive(secondary), true);
+    store.revokePlan(pro);
+    assert.equal(store.groupIsActive(secondary), false);
+
+    await event(secondary, 'remove', pro);
+    await groups.onCreated(socket, {
+      id: secondary, subject: 'Secundário', owner: '6000@lid', participants: [{ id: me.lid }],
+    }, signal);
+    assert.deepEqual(store.groupAdder(secondary), { user: admin, role: 'admin' });
+    assert.equal(store.groupIsActive(secondary), true);
+
+    const day = '2026-11-27';
+    assert.equal(store.reserve('fig', basic, day, 3), 'reserved');
+    store.setGroupSettings({ mainGroup: secondary, admin });
+    assert.equal(store.beginSend('fig', { group: mainGroup, mainOnly: true }), undefined);
+    await event(secondary, 'remove', admin);
+    assert.equal(store.groupIsActive(secondary), false);
+    assert.equal(groups.has(secondary), false);
+  } finally {
+    groups.disconnect(socket);
+    store.close();
+  }
+});
+
+test('a migração preserva cotas, planos Plus e grupos existentes até a validade anterior', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'doggin-migration-test-'));
+  const path = join(dir, 'doggin.sqlite');
+  const now = Date.now();
+  const expires = now + 86_400_000;
+  const group = '123@g.us';
+  const phone = '5511000000000@s.whatsapp.net';
+  const lid = '1234@lid';
+  const day = '2026-11-27';
+  const prior = new DatabaseSync(path);
+  let store;
+  try {
+    prior.exec(`
+      CREATE TABLE identities (lid TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE) STRICT;
+      CREATE TABLE plus (user_id TEXT PRIMARY KEY, expires_ms INTEGER NOT NULL) STRICT;
+      CREATE TABLE groups (group_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL) STRICT;
+      CREATE TABLE requests (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL, day TEXT NOT NULL, created_ms INTEGER NOT NULL,
+        counts INTEGER NOT NULL, state TEXT NOT NULL
+      ) STRICT;
+    `);
+    prior.prepare('INSERT INTO identities VALUES (?, ?)').run(lid, phone);
+    prior.prepare('INSERT INTO groups VALUES (?, ?)').run(group, lid);
+    prior.prepare('INSERT INTO plus VALUES (?, ?)').run(phone, expires);
+    prior.prepare('INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?)').run('antigo', lid, day, now, 1, 'sent');
+    store = new Store(path);
+    assert.equal(store.used(phone, day), 1);
+    assert.equal(store.history(phone)[0].state, 'sent');
+    assert.equal(store.planFor(lid, now).expiresMs, expires);
+    assert.equal(store.groupIsActive(group, now), true);
+    store.grantPlus(phone, 1, now);
+    const reopened = new Store(path);
+    try {
+      assert.equal(reopened.planFor(phone, expires).name, 'plus');
+      assert.equal(reopened.groupIsActive(group, expires), false);
+      assert.equal(reopened.activateGroup(group, phone, expires), 'requires_pro');
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    store?.close();
+    prior.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('bloqueio e pausa persistem, cancelam reservas e preservam envios iniciados', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'doggin-dispatch-test-'));
+  const path = join(dir, 'doggin.sqlite');
+  const phone = '5511000000000@s.whatsapp.net';
+  const lid = '1234@lid';
+  const day = '2026-11-27';
+  const now = Date.now();
+  const store = new Store(path);
+  const operator = new Store(path);
+  try {
+    store.rememberIdentity(lid, phone);
+    assert.equal(store.reserve('aguardando', lid, day, 3, now), 'reserved');
+    operator.block(phone, 'Abuso de fila', now);
+    assert.equal(store.blockFor(lid).reason, 'Abuso de fila');
+    assert.equal(store.beginSend('aguardando'), undefined);
+    assert.equal(store.used(phone, day), 0);
+    assert.equal(store.reserve('bloqueado', lid, day, 3, now), 'disabled');
+    assert.equal(operator.unblock(lid), true);
+    assert.equal(store.reserve('enviado', lid, day, 3, now), 'reserved');
+    assert.equal(store.beginSend('enviado'), 'basic');
+    store.markSent('enviado', { plan: 'basic', media: 'video', format: 'soundSticker', at: now });
+    assert.equal(store.history(phone)[0].format, 'soundSticker');
+    assert.equal(store.reserve('incerto', phone, day, 3, now), 'reserved');
+    assert.equal(store.beginSend('incerto'), 'basic');
+    assert.equal(store.reserve('descartar', phone, day, 3, now), 'reserved');
+    operator.setPaused(true);
+    const reopened = new Store(path);
+    try {
+      assert.equal(reopened.isPaused(), true);
+      assert.equal(reopened.isPending('descartar'), false);
+      assert.equal(reopened.used(phone, day), 2);
+      assert.equal(reopened.reserve('pausado', phone, day, 3, now), 'disabled');
+      reopened.setPaused(false);
+      assert.equal(reopened.reserve('incerto', phone, day, 3, now), 'duplicate');
+      assert.equal(reopened.history(phone).length, 2);
+      reopened.pruneRequests(now + 8 * 86_400_000);
+      assert.equal(reopened.history(phone).length, 0);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    operator.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a fila reserva espaço para outras conversas quando um grupo atinge seu limite', async () => {
+  const errors = [];
+  const queue = new Queue(1, 4, error => errors.push(error), 2);
+  const hold = Promise.withResolvers();
+  const work = { run: () => hold.promise };
+  assert.equal(queue.add({ ...work, chat: 'grupo-1' }), 'accepted');
+  assert.equal(queue.add({ ...work, chat: 'grupo-1' }), 'accepted');
+  assert.equal(queue.add({ ...work, chat: 'grupo-1' }), 'chat_full');
+  assert.equal(queue.add({ ...work, chat: 'grupo-2' }), 'accepted');
+  hold.resolve();
+  await queue.idle();
+  assert.equal(queue.add({ ...work, chat: 'grupo-1' }), 'accepted');
+  await queue.idle();
+  assert.deepEqual(errors, []);
 });
 
 test('duas instâncias não conseguem abrir a mesma sessão', async () => {
@@ -156,9 +345,20 @@ test('reconhece mídia na legenda ou citada e preserva a visualização única',
   const wrapped = { ephemeralMessage: { message: { documentWithCaptionMessage: { message: { documentMessage: gif } } } } };
   assert.equal(messageText(wrapped), '!fig');
   assert.equal(findMedia(wrapped).type, 'document');
-  assert.equal(findMedia({
-    extendedTextMessage: { text: '!fig', contextInfo: { quotedMessage: { videoMessage: {} } } },
-  }).type, 'video');
+  const chat = '123@g.us';
+  const participant = '4000@lid';
+  const reply = {
+    key: { remoteJid: chat, id: 'comando' },
+    message: { extendedTextMessage: { text: '!fig', contextInfo: {
+      stanzaId: 'video-original', participant, quotedMessage: { videoMessage: {} },
+    } } },
+  };
+  const media = findMedia(reply.message);
+  assert.equal(media.type, 'video');
+  assert.deepEqual(mediaReactionKey({ user: { lid: '5000@lid' } }, reply, media), {
+    id: 'video-original', remoteJid: chat, fromMe: false, participant,
+  });
+  assert.equal(mediaReactionKey({}, reply, { ...media, quote: { ...media.quote, remoteJid: '456@g.us' } }), undefined);
   assert.equal(findMedia({ imageMessage: { viewOnce: true } }), undefined);
 });
 

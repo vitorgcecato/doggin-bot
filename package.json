@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "start": "node --env-file-if-exists=.env dist/main.js",
+    "admin": "node --env-file-if-exists=.env dist/admin.js",
     "plus": "node --env-file-if-exists=.env dist/admin.js",
     "test": "npm run build && node --test test/*.test.mjs"
   },

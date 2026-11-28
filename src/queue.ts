@@ -1,11 +1,13 @@
 interface Job {
   owner?: string;
+  chat?: string;
   run: () => Promise<void>;
 }
 
 export class Queue {
   readonly #waiting: Job[] = [];
   readonly #owners = new Set<string>();
+  readonly #chats = new Map<string, number>();
   readonly #idleListeners = new Set<() => void>();
   #working = 0;
 
@@ -13,6 +15,7 @@ export class Queue {
     private readonly workers: number,
     private readonly maxWaiting: number,
     private readonly onError: (error: unknown) => void,
+    private readonly maxPerChat = Infinity,
   ) {}
 
   get size() {
@@ -22,6 +25,11 @@ export class Queue {
   add(job: Job) {
     if (job.owner !== undefined && this.#owners.has(job.owner)) return 'already_queued';
     if (this.#waiting.length >= this.maxWaiting) return 'full';
+    if (job.chat !== undefined) {
+      const active = this.#chats.get(job.chat) ?? 0;
+      if (active >= this.maxPerChat) return 'chat_full';
+      this.#chats.set(job.chat, active + 1);
+    }
     this.#waiting.push(job);
     if (job.owner !== undefined) this.#owners.add(job.owner);
     this.#start();
@@ -44,6 +52,11 @@ export class Queue {
     } finally {
       this.#working -= 1;
       if (job.owner !== undefined) this.#owners.delete(job.owner);
+      if (job.chat !== undefined) {
+        const active = (this.#chats.get(job.chat) ?? 1) - 1;
+        if (active === 0) this.#chats.delete(job.chat);
+        else this.#chats.set(job.chat, active);
+      }
       this.#start();
       if (this.#working === 0) {
         for (const resolve of this.#idleListeners) resolve();

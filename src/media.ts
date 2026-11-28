@@ -19,7 +19,7 @@ export type Result =
   | { kind: 'soundVideo'; video: Buffer };
 
 type Tools = Pick<Config, 'ffmpeg' | 'ffprobe' | 'maxInputBytes' | 'maxSeconds'>;
-type Conversion = { mode: 'sticker' | SoundMode; signal?: AbortSignal };
+type Conversion = { mode: 'sticker' | SoundMode; preferAudio?: boolean; signal?: AbortSignal };
 type Probe = {
   format?: { format_name?: string };
   streams?: Array<{ codec_type: string; width?: number; height?: number; disposition?: { attached_pic?: number } }>;
@@ -81,7 +81,8 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     const source = join(temp, 'input');
     await writeFile(source, input, { mode: 0o600, signal });
     const { staticImage, audio } = await probe(source, config, signal);
-    const seconds = request.mode === 'sticker' ? config.maxSeconds : Math.min(config.maxSeconds, 5);
+    const mode = request.mode === 'sticker' && request.preferAudio && !staticImage && audio ? 'native' : request.mode;
+    const seconds = mode === 'sticker' ? config.maxSeconds : Math.min(config.maxSeconds, 5);
     const run = async (args: string[]) => {
       try {
         await exec(config.ffmpeg, [
@@ -94,10 +95,10 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
       }
     };
 
-    if (request.mode !== 'sticker' && (staticImage || !audio)) {
+    if (mode !== 'sticker' && (staticImage || !audio)) {
       throw new MediaError('Esse arquivo não tem uma faixa de áudio. Envie um vídeo com som.');
     }
-    if (request.mode === 'video') {
+    if (mode === 'video') {
       const path = join(temp, 'reaction.mp4');
       await run([
         '-map', '0:V:0', '-map', '0:a:0', '-sn', '-dn', '-t', String(seconds),
@@ -120,18 +121,27 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
       throw new MediaError('A foto ficou grande demais para uma figurinha. Tente uma imagem mais simples.');
     }
 
-    for (const [fps, quality] of [[15, 78], [12, 64], [10, 50], [8, 36], [6, 22], [5, 12]]) {
+    const encodeAnimation = async (fps: number, quality: number, codec: 'libwebp_anim' | 'libwebp') => {
       await run([
         '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds), '-vf', 'fps=' + fps + ',' + fit,
-        '-c:v', 'libwebp_anim', '-compression_level', '4', '-quality', String(quality), '-loop', '0', path,
+        '-c:v', codec, '-compression_level', '4', '-quality', String(quality), '-loop', '0', path,
       ]);
-      const webp = await readFile(path, { signal });
+      return readFile(path, { signal });
+    };
+    for (const [fps, quality] of [[15, 78], [12, 64], [10, 50], [8, 36], [6, 22], [5, 12]]) {
+      let webp = await encodeAnimation(fps, quality, 'libwebp_anim');
       if (webp.length > 500_000) continue;
-      const durationMs = webpDuration(webp);
-      if (request.mode === 'sticker' && (durationMs > 0 || webp.length <= 100_000)) {
+      let durationMs = webpDuration(webp);
+      if (mode === 'native' && durationMs === 0) {
+        // libwebp_anim pode condensar uma cena parada em uma imagem estática.
+        webp = await encodeAnimation(fps, quality, 'libwebp');
+        if (webp.length > 500_000) continue;
+        durationMs = webpDuration(webp);
+      }
+      if (mode === 'sticker' && (durationMs > 0 || webp.length <= 100_000)) {
         return { kind: 'sticker', webp, animated: durationMs > 0 };
       }
-      if (request.mode === 'sticker') continue;
+      if (mode === 'sticker') continue;
       if (durationMs === 0) throw new MediaError('Envie um vídeo um pouco mais longo para criar a figurinha com som.');
 
       const audioPath = join(temp, 'sound.ogg');

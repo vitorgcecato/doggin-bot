@@ -1,6 +1,6 @@
 import { createDecipheriv, createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { getMediaKeys, jidNormalizedUser } from '@whiskeysockets/baileys';
-import type { proto, WAMessage, WASocket } from '@whiskeysockets/baileys';
+import { getMediaKeys, isJidGroup, jidNormalizedUser } from '@whiskeysockets/baileys';
+import type { proto, WAMessage, WAMessageKey, WASocket } from '@whiskeysockets/baileys';
 import { MediaError } from './media.js';
 
 const documentTypes = new Set([
@@ -22,27 +22,42 @@ export function messageText(content?: proto.IMessage | null) {
     value?.videoMessage?.caption ?? value?.documentMessage?.caption ?? '';
 }
 
-type Media =
+type Media = (
   | { type: 'image'; content: proto.Message.IImageMessage }
   | { type: 'video'; content: proto.Message.IVideoMessage }
-  | { type: 'document'; content: proto.Message.IDocumentMessage };
+  | { type: 'document'; content: proto.Message.IDocumentMessage }
+) & { quote?: proto.IContextInfo };
 
-export function findMedia(message?: proto.IMessage | null): Media | undefined {
+export function findMedia(message?: proto.IMessage | null, includeQuoted = true): Media | undefined {
   const current = contentOf(message);
   const context = current?.extendedTextMessage?.contextInfo ?? current?.imageMessage?.contextInfo ??
     current?.videoMessage?.contextInfo ?? current?.documentMessage?.contextInfo;
-  for (const source of [current, contentOf(context?.quotedMessage)]) {
+  const quoted = includeQuoted ? contentOf(context?.quotedMessage) : undefined;
+  for (const source of [current, quoted]) {
+    const quote = source === quoted ? context ?? undefined : undefined;
     if (source?.viewOnceMessage || source?.viewOnceMessageV2 || source?.viewOnceMessageV2Extension) continue;
     if (source?.imageMessage && !source.imageMessage.viewOnce) {
-      return { type: 'image', content: source.imageMessage };
+      return { type: 'image', content: source.imageMessage, quote };
     }
     if (source?.videoMessage && !source.videoMessage.viewOnce) {
-      return { type: 'video', content: source.videoMessage };
+      return { type: 'video', content: source.videoMessage, quote };
     }
     if (source?.documentMessage && documentTypes.has(source.documentMessage.mimetype?.split(';')[0] ?? '')) {
-      return { type: 'document', content: source.documentMessage };
+      return { type: 'document', content: source.documentMessage, quote };
     }
   }
+}
+
+export function mediaReactionKey(socket: WASocket, incoming: WAMessage, media: Media): WAMessageKey | undefined {
+  if (!media.quote) return incoming.key;
+  const { stanzaId, participant, remoteJid } = media.quote;
+  const chat = incoming.key.remoteJid;
+  if (!chat || !stanzaId || (remoteJid && remoteJid !== chat && remoteJid !== incoming.key.remoteJidAlt)) return;
+  const author = knownAccountIds(participant);
+  if (!author.user) return;
+  const me = knownAccountIds(socket.user?.id, socket.user?.lid, socket.user?.phoneNumber);
+  const fromMe = author.user === me.phone || author.user === me.lid;
+  return { id: stanzaId, remoteJid: chat, fromMe, participant: isJidGroup(chat) ? author.user : undefined };
 }
 
 function cdnUrl(value?: string | null): string | undefined {
@@ -115,16 +130,30 @@ export async function loadMedia(media: Media, limit: number, signal: AbortSignal
   return result;
 }
 
-export async function senderIds(socket: WASocket, message: WAMessage, group: boolean) {
-  const key = message.key;
-  const ids = group ? [key.participant, key.participantAlt] : [key.remoteJid, key.remoteJidAlt];
+export function knownAccountIds(...ids: (string | null | undefined)[]) {
   const normalized = ids.map(id => jidNormalizedUser(id ?? undefined));
   const lid = normalized.find(id => /^\d+@lid$/.test(id));
-  let phone = normalized.find(id => /^\d+@s\.whatsapp\.net$/.test(id));
+  const phone = normalized.find(id => /^\d+@s\.whatsapp\.net$/.test(id));
+  return { lid, phone, user: phone ?? lid };
+}
+
+export async function accountIds(socket: WASocket, ...ids: (string | null | undefined)[]) {
+  let { lid, phone } = knownAccountIds(...ids);
   if (lid && !phone) {
     const known = await socket.signalRepository.lidMapping.getPNForLID(lid);
     const mapped = jidNormalizedUser(known ?? undefined);
     if (/^\d+@s\.whatsapp\.net$/.test(mapped)) phone = mapped;
   }
   return { lid, phone, user: phone ?? lid };
+}
+
+export function senderIds(socket: WASocket, message: WAMessage, group: boolean) {
+  const { participant, participantAlt, remoteJid, remoteJidAlt } = message.key;
+  return group ? accountIds(socket, participant, participantAlt) : accountIds(socket, remoteJid, remoteJidAlt);
+}
+
+export function transportStatus(error: unknown) {
+  const response = error as { output?: { statusCode?: unknown }; statusCode?: unknown };
+  const code = response?.output?.statusCode ?? response?.statusCode;
+  return typeof code === 'number' ? code : undefined;
 }

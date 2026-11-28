@@ -24,6 +24,8 @@ let dir;
 let image;
 let gif;
 let video;
+let silentVideo;
+let stillVideo;
 
 before(async () => {
   await checkMediaTools(config);
@@ -38,6 +40,11 @@ before(async () => {
   video = await make('audio.mp4', [
     '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=15:d=2.5',
     '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=2.5', '-c:v', 'libx264', '-c:a', 'aac', '-shortest',
+  ]);
+  silentVideo = await make('silent.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=96x48:r=12:d=1.5', '-c:v', 'libx264']);
+  stillVideo = await make('still.mp4', [
+    '-f', 'lavfi', '-i', 'color=navy:s=96x48:r=15:d=2',
+    '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=2', '-c:v', 'libx264', '-c:a', 'aac', '-shortest',
   ]);
 });
 
@@ -64,9 +71,9 @@ test('foto vira WebP de 512 por 512 abaixo de 100 KB', async () => {
   assert.deepEqual([streams[0].width, streams[0].height], [512, 512]);
 });
 
-test('GIF e vídeo viram WebP animado abaixo de 500 KB', async () => {
-  for (const source of [gif, video]) {
-    const result = await convertMedia(source, { mode: 'sticker' }, config);
+test('GIF e vídeo sem faixa de áudio viram WebP animado abaixo de 500 KB', async () => {
+  for (const [source, preferAudio] of [[gif, false], [silentVideo, true]]) {
+    const result = await convertMedia(source, { mode: 'sticker', preferAudio }, config);
     assert.equal(result.kind, 'sticker');
     assert.equal(result.animated, true);
     assert.ok(result.webp.length < 500_000);
@@ -76,12 +83,14 @@ test('GIF e vídeo viram WebP animado abaixo de 500 KB', async () => {
 });
 
 test('o som nativo gera uma faixa Opus sincronizada com a animação', async () => {
-  const result = await convertMedia(video, { mode: 'native' }, config);
-  assert.equal(result.kind, 'soundSticker');
-  assert.equal(result.durationMs, webpDuration(result.webp));
-  const { streams, format } = await probe('sound.ogg', result.opus);
-  assert.equal(streams[0].codec_name, 'opus');
-  assert.ok(Math.abs(Number(format.duration) - result.durationMs / 1000) < 0.1);
+  for (const [source, request] of [[video, { mode: 'native' }], [stillVideo, { mode: 'sticker', preferAudio: true }]]) {
+    const result = await convertMedia(source, request, config);
+    assert.equal(result.kind, 'soundSticker');
+    assert.equal(result.durationMs, webpDuration(result.webp));
+    const { streams, format } = await probe('sound.ogg', result.opus);
+    assert.equal(streams[0].codec_name, 'opus');
+    assert.ok(Math.abs(Number(format.duration) - result.durationMs / 1000) < 0.1);
+  }
 });
 
 test('o modo de compatibilidade produz um MP4 quadrado com áudio', async () => {
@@ -114,58 +123,108 @@ async function whatsappMedia(input, type) {
   }
 }
 
-test('processa foto no grupo Free até a cota e preserva a vaga em uma falha', async t => {
-  const original = await whatsappMedia(image, 'image');
+test('reage à mídia do grupo principal e informa a cota após cada figurinha do Básico', async t => {
+  const originals = {
+    image: await whatsappMedia(image, 'image'),
+    gif: await whatsappMedia(gif, 'document'),
+    video: await whatsappMedia(video, 'video'),
+  };
+  for (const [type, original] of Object.entries(originals)) original.content.url += '/' + type;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(String(url), original.content.url);
+    const original = Object.values(originals).find(input => input.content.url === String(url));
+    assert.ok(original);
     assert.equal(options.redirect, 'error');
     assert.ok(options.signal);
     return new Response(original.encrypted);
   });
   const group = '120000000000000000@g.us';
   const user = '5511000000000@s.whatsapp.net';
+  const secondary = '456@g.us';
   const store = new Store(':memory:');
-  const bot = new Doggin(botConfig({ DOGGIN_FREE_GROUPS: group }), store);
+  store.setGroupSettings({ mainGroup: group, admin: null });
+  const bot = new Doggin(botConfig({ DOGGIN_FREE_GROUPS: secondary }), store);
   const text = [];
   const sent = [];
+  const events = [];
   const socket = {
     user: { id: '5511999999999@s.whatsapp.net' },
-    sendMessage: async (_, content) => text.push(content.text),
+    sendMessage: async (chat, content, options) => {
+      if (content.react) events.push([content.react.text, content.react.key.id, chat]);
+      else {
+        text.push(content.text);
+        events.push(['texto', options.quoted.key.id, chat]);
+      }
+    },
     waUploadToServer: async () => ({ mediaUrl: 'https://mmg.whatsapp.net/test-output', directPath: '/test-output' }),
-    relayMessage: async (chat, content) => sent.push({ chat, content }),
+    relayMessage: async (chat, content) => {
+      sent.push({ chat, content });
+      events.push(['figurinha', content.stickerMessage.contextInfo.stanzaId, chat]);
+    },
   };
   const signal = new AbortController().signal;
-  const process = async (id, caption, chat = group) => {
+  const process = async (id, caption, chat = group, type = 'image') => {
+    const media = { ...originals[type].content, caption };
+    const message = type === 'gif' ? { documentMessage: { ...media, mimetype: 'image/gif' } }
+      : type === 'video' ? { videoMessage: media } : { imageMessage: media };
     await bot.receive(socket, {
       key: { remoteJid: chat, participant: user, id },
-      message: { imageMessage: { ...original.content, caption } },
+      message,
     }, signal);
     await bot.idle();
   };
 
   try {
     await process('pv', '!fig', user);
-    assert.match(text.at(-1), /recurso do Doggin Plus/);
+    await process('secundario', '', secondary);
+    await bot.receive(socket, {
+      key: { remoteJid: group, participant: user, id: 'citada' },
+      message: { extendedTextMessage: { text: 'olá', contextInfo: { quotedMessage: { imageMessage: originals.image.content } } } },
+    }, signal);
+    await bot.idle();
+    assert.equal(text.length, 0);
+    assert.equal(sent.length, 0);
+    assert.equal(events.length, 0);
     await process('sem-audio', '!som');
     assert.match(text.at(-1), /não tem uma faixa de áudio/);
-    for (const id of ['fig1', 'fig2', 'fig3', 'fig4']) await process(id, '!fig');
+    assert.deepEqual(events.map(event => event[0]), ['⏳', 'texto', '⚠️']);
+    await process('foto', 'legenda sem comando');
+    await process('gif', '', group, 'gif');
+    await process('video', '', group, 'video');
+    assert.deepEqual(text.slice(1).map(value => value.match(/(\d) de 3/)[1]), ['2', '1', '0']);
+    assert.deepEqual(events.slice(3), ['foto', 'gif', 'video'].flatMap(id =>
+      ['⏳', 'figurinha', '✅', 'texto'].map(event => [event, id, group])));
+    const before = events.length;
+    await process('cota-automatica', '');
+    assert.deepEqual(events.slice(before), [['texto', 'cota-automatica', group]]);
+    assert.match(text.at(-1), /0 de 3 figurinhas disponíveis hoje/);
+    await process('cota-comando', '!fig');
     assert.equal(sent.length, 3);
     assert.ok(sent.every(msg => msg.chat === group && msg.content.stickerMessage?.width === 512));
-    assert.match(text.at(-1), /usou as 3 figurinhas de hoje/);
-    await process('fig1', '!fig');
+    assert.deepEqual(sent.map(msg => msg.content.stickerMessage.isAnimated), [false, true, true]);
+    assert.deepEqual(store.history(user).map(row => [row.media, row.format]).sort(), [
+      ['gif', 'sticker'], ['image', 'sticker'], ['video', 'soundSticker'],
+    ]);
+    assert.match(text.at(-1), /0 de 3 figurinhas disponíveis hoje/);
+    await process('foto', '');
     assert.equal(sent.length, 3);
 
     store.grantPlus(user, 30);
+    await process('pv-plus-sem-comando', '', user);
+    assert.equal(sent.length, 3);
+    const previousTextCount = text.length;
     await process('pv-plus', '!fig', user);
     assert.equal(sent.length, 4);
     assert.equal(sent.at(-1).chat, user);
+    assert.equal(text.length, previousTextCount);
+    assert.deepEqual(events.slice(-3), ['⏳', 'figurinha', '✅'].map(event => [event, 'pv-plus', user]));
+    assert.ok(store.history(user).some(row => row.plan === 'plus' && row.media === 'image' && row.format === 'sticker'));
   } finally {
     await bot.idle();
     store.close();
   }
 });
 
-test('prepara e envia a figurinha sonora pelo fluxo completo com transporte simulado', async t => {
+test('envia figurinha sonora no privado ao pedir !fig em um vídeo citado', async t => {
   const original = await whatsappMedia(video, 'video');
   t.mock.method(globalThis, 'fetch', async () => new Response(original.encrypted));
   const user = '5511000000000@s.whatsapp.net';
@@ -174,9 +233,13 @@ test('prepara e envia a figurinha sonora pelo fluxo completo com transporte simu
   const bot = new Doggin(botConfig({ DOGGIN_MAX_SECONDS: '2' }), store);
   const types = [];
   const wire = [];
+  const reactions = [];
   const socket = {
     user: { id: '5511999999999@s.whatsapp.net' },
-    sendMessage: async (_, content) => assert.fail(content.text),
+    sendMessage: async (_, content) => {
+      assert.ok(content.react);
+      reactions.push([content.react.text, content.react.key.id]);
+    },
     waUploadToServer: async (_, meta) => {
       types.push(meta.mediaType);
       return { mediaUrl: 'https://mmg.whatsapp.net/test-' + meta.mediaType, directPath: '/test-' + meta.mediaType };
@@ -189,13 +252,63 @@ test('prepara e envia a figurinha sonora pelo fluxo completo com transporte simu
   try {
     await bot.receive(socket, {
       key: { remoteJid: user, id: 'audio1' },
-      message: { videoMessage: { ...original.content, caption: '!som' } },
+      message: { extendedTextMessage: { text: '!fig', contextInfo: {
+        stanzaId: 'video-citado', participant: user, quotedMessage: { videoMessage: original.content },
+      } } },
     }, new AbortController().signal);
     await bot.idle();
     assert.deepEqual(types, ['sticker', 'audio']);
+    assert.deepEqual(reactions, [['⏳', 'video-citado'], ['✅', 'video-citado']]);
     assert.equal(wire.length, 1);
     assert.ok(Buffer.from(wire[0]).includes(Buffer.from('audio/ogg')));
+    assert.equal(store.history(user)[0].format, 'soundSticker');
   } finally {
+    await bot.idle();
+    store.close();
+  }
+});
+
+test('desativar o bot cancela a conversão pendente e permite retomar o atendimento', { timeout: 5000 }, async t => {
+  const original = await whatsappMedia(image, 'image');
+  const started = Promise.withResolvers();
+  const download = t.mock.method(globalThis, 'fetch', async (_, { signal }) => {
+    started.resolve();
+    await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    assert.fail('O download deveria ter sido cancelado');
+  });
+  const store = new Store(':memory:');
+  const group = '123@g.us';
+  const user = '5511000000000@s.whatsapp.net';
+  const config = botConfig({ DOGGIN_FREE_GROUPS: group });
+  const bot = new Doggin(config, store);
+  const calls = [];
+  const connection = new AbortController();
+  const socket = {
+    user: { id: '5511999999999@s.whatsapp.net' },
+    sendMessage: async (_, content) => { calls.push(content.react?.text ?? content.text); },
+    relayMessage: async () => { calls.push('figurinha'); },
+  };
+  const receive = (id, message) => bot.receive(socket, {
+    key: { remoteJid: group, participant: user, id }, message,
+  }, connection.signal);
+  try {
+    await receive('pendente', { imageMessage: { ...original.content, caption: '!fig' } });
+    await started.promise;
+    bot.setEnabled(false);
+    await bot.idle();
+    assert.equal(bot.status().enabled, false);
+    assert.deepEqual(calls, ['⏳']);
+    assert.equal(store.used(user, config.dayFormat.format(Date.now())), 0);
+    await receive('durante', { conversation: '!ajuda' });
+    assert.deepEqual(calls, ['⏳']);
+    assert.equal(download.mock.callCount(), 1);
+    bot.setEnabled(true);
+    await receive('depois', { conversation: '!ajuda' });
+    await bot.idle();
+    assert.equal(bot.status().enabled, true);
+    assert.match(calls.at(-1), /Doggin/);
+  } finally {
+    connection.abort();
     await bot.idle();
     store.close();
   }
@@ -211,7 +324,7 @@ test('o modo de teste converte mídia na conversa consigo mesmo sem Plus', async
   const lid = '1234@lid';
   const socket = {
     user: { id: '5511999999999:55@s.whatsapp.net', lid },
-    sendMessage: async (_, content) => assert.fail(content.text),
+    sendMessage: async (_, content) => assert.ok(content.react),
     waUploadToServer: async () => ({ mediaUrl: 'https://mmg.whatsapp.net/test-output', directPath: '/test-output' }),
     relayMessage: async (chat, content) => sent.push({ chat, content }),
   };
@@ -246,7 +359,7 @@ test('uma rajada de 200 comandos respeita a capacidade e libera a cota ao descon
   });
   const store = new Store(':memory:');
   const group = '123@g.us';
-  const conf = botConfig({ DOGGIN_FREE_GROUPS: group, DOGGIN_WORKERS: '2', DOGGIN_QUEUE_SIZE: '3' });
+  const conf = botConfig({ DOGGIN_FREE_GROUPS: group, DOGGIN_WORKERS: '2', DOGGIN_QUEUE_SIZE: '3', DOGGIN_CHAT_QUEUE_SIZE: '5' });
   const bot = new Doggin(conf, store);
   const controller = new AbortController();
   const day = conf.dayFormat.format(Date.now());
@@ -254,7 +367,7 @@ test('uma rajada de 200 comandos respeita a capacidade e libera a cota ao descon
   const texts = [];
   const socket = {
     user: { id: '5511999999999@s.whatsapp.net' },
-    sendMessage: async (_, content) => texts.push(content.text),
+    sendMessage: async (_, content) => { if (content.text) texts.push(content.text); },
     waUploadToServer: async () => assert.fail('Upload após desconexão'),
     relayMessage: async () => assert.fail('Envio após desconexão'),
   };
@@ -280,6 +393,145 @@ test('uma rajada de 200 comandos respeita a capacidade e libera a cota ao descon
     } finally {
       store.close();
     }
+  }
+});
+
+test('bloqueio enquanto a mídia é preparada impede a entrega e devolve a cota', async t => {
+  const original = await whatsappMedia(image, 'image');
+  t.mock.method(globalThis, 'fetch', async () => new Response(original.encrypted));
+  const store = new Store(':memory:');
+  const group = '123@g.us';
+  const user = '5511000000000@s.whatsapp.net';
+  const config = botConfig({ DOGGIN_FREE_GROUPS: group });
+  const bot = new Doggin(config, store);
+  let uploaded = 0;
+  let sent = 0;
+  const reactions = [];
+  const socket = {
+    user: { id: '5511999999999@s.whatsapp.net' },
+    sendMessage: async (_, content) => {
+      if (content.react) reactions.push(content.react.text);
+      else sent += 1;
+    },
+    waUploadToServer: async () => {
+      uploaded += 1;
+      store.block(user, 'Teste');
+      return { mediaUrl: 'https://mmg.whatsapp.net/test-output', directPath: '/test-output' };
+    },
+    relayMessage: async () => { sent += 1; },
+  };
+  try {
+    await bot.receive(socket, {
+      key: { remoteJid: group, participant: user, id: 'bloqueado' },
+      message: { imageMessage: { ...original.content, caption: '!fig' } },
+    }, new AbortController().signal);
+    await bot.idle();
+    assert.equal(uploaded, 1);
+    assert.equal(sent, 0);
+    assert.deepEqual(reactions, ['⏳']);
+    assert.equal(store.used(user, config.dayFormat.format(Date.now())), 0);
+    assert.equal(store.history(user).length, 0);
+  } finally {
+    await bot.idle();
+    store.close();
+  }
+});
+
+test('o bot responde só nas conversas liberadas e ignora um assinante bloqueado', async () => {
+  const store = new Store(':memory:');
+  const user = '5511000000000@s.whatsapp.net';
+  const lid = '1234@lid';
+  const community = '123@g.us';
+  const otherGroup = '456@g.us';
+  const bot = new Doggin(botConfig({ DOGGIN_FREE_GROUPS: community }), store);
+  const replies = [];
+  const socket = { sendMessage: async (chat, { text }) => { replies.push({ chat, text }); } };
+  const signal = new AbortController().signal;
+  let id = 0;
+  const command = async (remoteJid, conversation) => {
+    await bot.receive(socket, {
+      key: { remoteJid, participant: user, id: String(++id) },
+      message: { conversation },
+    }, signal);
+    await bot.idle();
+  };
+  try {
+    await command(user, '!plano id');
+    await command(user, '!ajuda');
+    await command(otherGroup, '!ajuda');
+    await command(otherGroup, '!grupo id');
+    await command(otherGroup, '!grupo ativar');
+    assert.equal(replies.length, 0);
+    assert.equal(store.groupIsActive(otherGroup), false);
+    assert.equal(store.reserve('pendente-privado', user, '2026-11-27', 3), 'reserved');
+    assert.equal(store.beginSend('pendente-privado', { paidOnly: true }), undefined);
+    assert.equal(store.cancel('pendente-privado'), true);
+
+    await command(community, '!plano');
+    assert.match(replies.at(-1).text, /Doggin Básico/);
+    store.grantPlus(user, 30);
+    await command(user, '!plano');
+    assert.match(replies.at(-1).text, /Doggin Plus ativo/);
+    await command(otherGroup, '!grupo ativar');
+    assert.equal(replies.length, 2);
+    assert.equal(store.groupIsActive(otherGroup), false);
+
+    store.grantPlan(user, 'pro', 30);
+    store.noteGroupAddition(otherGroup, '5511000000001@s.whatsapp.net');
+    await command(otherGroup, '!grupo ativar');
+    assert.equal(store.groupIsActive(otherGroup), false);
+    assert.equal(replies.length, 2);
+
+    store.noteGroupRemoval(otherGroup);
+    store.noteGroupAddition(otherGroup, user);
+    await command(otherGroup, '!ajuda');
+    assert.equal(store.groupIsActive(otherGroup), true);
+    assert.equal(replies.at(-1).chat, otherGroup);
+    assert.match(replies.at(-1).text, /Doggin/);
+
+    store.rememberIdentity(lid, user);
+    store.block(lid, 'Teste de bloqueio');
+    await command(user, '!ajuda');
+    await command(community, '!plano');
+    await command(otherGroup, '!grupo ativar');
+    assert.equal(replies.length, 3);
+
+    store.unblock(lid);
+    await command(otherGroup, '!grupo desativar');
+    assert.equal(store.groupIsActive(otherGroup), false);
+    await command(otherGroup, '!fig');
+    assert.equal(replies.length, 3);
+    await command(otherGroup, '!grupo ativar');
+    assert.equal(store.groupIsActive(otherGroup), true);
+    assert.match(replies.at(-1).text, /Doggin ativado/);
+  } finally {
+    await bot.idle();
+    store.close();
+  }
+});
+
+test('um limite do WhatsApp pausa a saída até retomada manual', async () => {
+  const store = new Store(':memory:');
+  const bot = new Doggin(botConfig(), store);
+  const user = '5511000000000@s.whatsapp.net';
+  store.grantPlus(user, 30);
+  let sent = 0;
+  const limited = Object.assign(new Error('envio limitado'), { output: { statusCode: 429 } });
+  const socket = { sendMessage: async () => { sent += 1; throw limited; } };
+  const signal = new AbortController().signal;
+  const help = id => bot.receive(socket, {
+    key: { remoteJid: user, id },
+    message: { conversation: '!ajuda' },
+  }, signal);
+  try {
+    await assert.rejects(help('limite'), error => error === limited);
+    await bot.idle();
+    assert.equal(store.isPaused(), true);
+    await help('pausado');
+    assert.equal(sent, 1);
+  } finally {
+    await bot.idle();
+    store.close();
   }
 });
 
