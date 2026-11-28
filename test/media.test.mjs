@@ -194,7 +194,35 @@ test('uma figurinha sonora de 30 segundos cabe em 500 KB com áudio e animação
   assert.ok(peak > 512, 'O tom de teste precisa continuar presente no fim do áudio');
 });
 
-test('uma figurinha sonora usa a compressão intermediária para manter oito quadros por segundo', async () => {
+test('a figurinha preserva a cadência original com quadros regulares e variáveis', async () => {
+  const file = join(dir, 'fps-original.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x96:r=25:d=0.8',
+    '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=0.8',
+    '-c:v', 'libx264', '-threads', '1', '-c:a', 'aac', '-shortest', file,
+  ], { timeout: 10_000 });
+  const result = await convertMedia(await readFile(file), { mode: 'native' }, readConfig({}));
+  assert.equal(result.kind, 'soundSticker');
+  assert.equal(result.durationMs, 800);
+  assert.ok(result.webp.length <= 500_000);
+  const frameTimes = [...webpChunks(result.webp)].filter(({ tag }) => tag === 'ANMF')
+    .map(({ offset }) => result.webp.readUIntLE(offset + 20, 3));
+  assert.deepEqual(frameTimes, Array(20).fill(40));
+
+  const variable = join(dir, 'fps-variable.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-i', file, '-vf', "select='not(eq(mod(n,4),1))'",
+    '-fps_mode', 'vfr', '-c:v', 'libx264', '-threads', '1', '-c:a', 'copy', variable,
+  ], { timeout: 10_000 });
+  const uneven = await convertMedia(await readFile(variable), { mode: 'native' }, readConfig({}));
+  assert.equal(uneven.kind, 'soundSticker');
+  assert.equal(uneven.durationMs, 800);
+  const unevenTimes = [...webpChunks(uneven.webp)].filter(({ tag }) => tag === 'ANMF')
+    .map(({ offset }) => uneven.webp.readUIntLE(offset + 20, 3));
+  assert.deepEqual(unevenTimes, Array.from({ length: 5 }, () => [80, 40, 40]).flat());
+});
+
+test('uma figurinha sonora detalhada aproveita o limite do WebP para manter o movimento', async () => {
   const file = join(dir, 'moving-sound.mp4');
   await exec(config.ffmpeg, [
     '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x160:r=24:d=12.5',
@@ -208,8 +236,7 @@ test('uma figurinha sonora usa a compressão intermediária para manter oito qua
   assert.ok(result.webp.length <= 500_000);
   const frameTimes = [...webpChunks(result.webp)].filter(({ tag }) => tag === 'ANMF')
     .map(({ offset }) => result.webp.readUIntLE(offset + 20, 3));
-  assert.equal(frameTimes.length, 100);
-  assert.ok(frameTimes.every(time => time === 125));
+  assert.ok(frameTimes.length >= 100, `A animação ficou com ${frameTimes.length} quadros`);
   await writeFile(join(dir, 'moving-sound.ogg'), result.opus);
   assert.equal((await decodedSamples('moving-sound.ogg')).length / 2, result.durationMs * 48);
 });
