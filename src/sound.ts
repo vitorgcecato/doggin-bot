@@ -1,7 +1,8 @@
-import { createCipheriv, createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { getMediaKeys, proto } from '@whiskeysockets/baileys';
+import { proto } from '@whiskeysockets/baileys';
 
-const stickerField = 26;
+const stickerMessageField = 26;
+const stickerAudioField = 26;
+const stickerMarkerField = 24;
 const soundMessageField = 134;
 const fieldWithBytes = (field: number) => (field << 3) | 2;
 
@@ -18,11 +19,13 @@ export function attachAudio(message: proto.IMessage, audio: proto.Message.IAudio
       const audio = value[audioAttachment];
       if (!audio || !value.stickerMessage) return encode(value, writer);
 
+      // O formato enviado pelos clientes inclui explicitamente o campo 24 com valor zero.
       const sticker = proto.Message.StickerMessage.encode(value.stickerMessage)
-        .uint32(fieldWithBytes(stickerField))
+        .uint32(stickerMarkerField << 3).uint32(0)
+        .uint32(fieldWithBytes(stickerAudioField))
         .bytes(proto.Message.AudioMessage.encode(audio).finish())
         .finish();
-      const embedded = encode({}).uint32(fieldWithBytes(stickerField)).bytes(sticker).finish();
+      const embedded = encode({}).uint32(fieldWithBytes(stickerMessageField)).bytes(sticker).finish();
       const envelope = proto.Message.FutureProofMessage.encode({}).uint32(fieldWithBytes(1)).bytes(embedded).finish();
 
       // Keep the plain sticker on the object for routing, and put only the
@@ -33,24 +36,4 @@ export function attachAudio(message: proto.IMessage, audio: proto.Message.IAudio
     enabled = true;
   }
   (message as SoundMessage)[audioAttachment] = audio;
-}
-
-export async function audioSidecar(audio: Buffer, mediaKey: Uint8Array, uploadedHash: Uint8Array): Promise<Buffer> {
-  const { iv, cipherKey, macKey } = await getMediaKeys(mediaKey, 'audio');
-  if (!iv || !cipherKey || !macKey) throw new Error('Chaves da mídia de áudio incompletas.');
-  const encrypt = createCipheriv('aes-256-cbc', cipherKey, iv);
-  const ciphertext = Buffer.concat([encrypt.update(audio), encrypt.final()]);
-  const tag = createHmac('sha256', macKey).update(iv).update(ciphertext).digest().subarray(0, 10);
-  const hash = createHash('sha256').update(ciphertext).update(tag).digest();
-  if (hash.length !== uploadedHash.length || !timingSafeEqual(hash, uploadedHash)) {
-    throw new Error('O áudio preparado não corresponde à mídia enviada.');
-  }
-  const parts: Buffer[] = [];
-  let previous: Uint8Array = iv;
-  for (let offset = 0; offset < ciphertext.length; offset += 64 * 1024) {
-    const block = ciphertext.subarray(offset, offset + 64 * 1024);
-    parts.push(createHmac('sha256', macKey).update(previous).update(block).digest().subarray(0, 10));
-    previous = block.subarray(-16);
-  }
-  return Buffer.concat(parts);
 }

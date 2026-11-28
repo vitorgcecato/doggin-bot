@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { proto } from '@whiskeysockets/baileys';
+import { encodeWAMessage, proto, unpadRandomMax16 } from '@whiskeysockets/baileys';
 import { readConfig, parseCommand } from '../dist/config.js';
 import { Store, lockSession } from '../dist/store.js';
 import { Queue } from '../dist/queue.js';
@@ -392,6 +392,10 @@ function field(bytes) {
     throw new Error('Campo protobuf incompleto.');
   };
   const tag = varint();
+  if ((tag & 7) === 0) {
+    const value = varint();
+    return { number: tag >>> 3, value, rest: bytes.subarray(cursor) };
+  }
   assert.equal(tag & 7, 2);
   const size = varint();
   return { number: tag >>> 3, data: bytes.subarray(cursor, cursor + size) };
@@ -401,18 +405,24 @@ test('o encoder de som preserva mensagens comuns e carrega áudio no envelope', 
   const ordinary = { conversation: 'Doggin' };
   const before = proto.Message.encode(ordinary).finish();
   const marked = { stickerMessage: { isAnimated: true } };
-  attachAudio(marked, { mimetype: 'audio/ogg; codecs=opus' });
+  attachAudio(marked, { mimetype: 'audio/ogg; codecs=opus', ptt: false });
   assert.deepEqual(proto.Message.encode(ordinary).finish(), before);
 
-  const envelope = field(proto.Message.encode({ ...marked }).finish());
+  const envelope = field(unpadRandomMax16(encodeWAMessage({ ...marked })));
   assert.equal(envelope.number, 134);
   const embedded = field(envelope.data);
   assert.equal(embedded.number, 1);
   const sticker = field(embedded.data);
   assert.equal(sticker.number, 26);
-  // The only known field in this fixture is isAnimated. Its bytes precede the audio.
+  // O marcador e o áudio ficam depois dos campos de figurinha que o Baileys conhece.
   const visual = proto.Message.StickerMessage.encode(marked.stickerMessage).finish();
-  const audio = field(sticker.data.subarray(visual.length));
+  const marker = field(sticker.data.subarray(visual.length));
+  assert.equal(marker.number, 24);
+  assert.equal(marker.value, 0);
+  const audio = field(marker.rest);
   assert.equal(audio.number, 26);
-  assert.equal(proto.Message.AudioMessage.decode(audio.data).mimetype, 'audio/ogg; codecs=opus');
+  const attachment = proto.Message.AudioMessage.decode(audio.data);
+  assert.equal(attachment.mimetype, 'audio/ogg; codecs=opus');
+  assert.equal(attachment.ptt, false);
+  assert.ok(Object.hasOwn(attachment, 'ptt'));
 });

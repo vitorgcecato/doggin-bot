@@ -90,6 +90,12 @@ test('o som nativo gera uma faixa Opus sincronizada com a animação', async () 
     const { streams, format } = await probe('sound.ogg', result.opus);
     assert.equal(streams[0].codec_name, 'opus');
     assert.ok(Math.abs(Number(format.duration) - result.durationMs / 1000) < 0.1);
+    const { stdout: samples } = await exec(config.ffmpeg, [
+      '-v', 'error', '-i', join(dir, 'sound.ogg'), '-map', '0:a:0', '-f', 's16le', 'pipe:1',
+    ], { encoding: 'buffer' });
+    let peak = 0;
+    for (let i = 0; i < samples.length; i += 2) peak = Math.max(peak, Math.abs(samples.readInt16LE(i)));
+    assert.ok(peak > 512, 'O tom de teste precisa estar presente no áudio decodificado');
   }
 });
 

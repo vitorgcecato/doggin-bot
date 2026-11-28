@@ -2,7 +2,7 @@ import { generateWAMessageFromContent, prepareWAMessageMedia } from '@whiskeysoc
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { stickerSize } from './media.js';
 import type { Result } from './media.js';
-import { attachAudio, audioSidecar } from './sound.js';
+import { attachAudio } from './sound.js';
 
 export async function prepareReply(socket: WASocket, jid: string, quoted: WAMessage, result: Result) {
   const userJid = socket.user?.id;
@@ -27,11 +27,11 @@ export async function prepareReply(socket: WASocket, jid: string, quoted: WAMess
     const clips = await prepareWAMessageMedia({
       audio: result.opus,
       mimetype: 'audio/ogg; codecs=opus',
+      ptt: false,
       seconds: Math.max(1, Math.ceil(result.durationMs / 1000)),
     }, options);
     const audio = clips.audioMessage;
     if (!audio?.mediaKey || !audio.fileEncSha256) throw new Error('Não consegui preparar o áudio da figurinha.');
-    audio.streamingSidecar = await audioSidecar(result.opus, audio.mediaKey, audio.fileEncSha256);
     attachAudio(outgoing.message, audio);
   }
   return outgoing;
