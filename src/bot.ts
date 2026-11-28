@@ -34,7 +34,7 @@ export class Doggin {
 
   constructor(private readonly config: Config, private readonly store: Store, private readonly metrics?: Metrics) {
     this.#queue = new Queue(config.workers, config.queueSize,
-      () => console.error('Falha ao finalizar uma tarefa.'), config.chatQueueSize);
+      () => console.error('Falha ao finalizar uma tarefa.'), config.chatQueueSize, config.userQueueSize);
     this.#outbox = new Outbox(config);
   }
 
@@ -208,7 +208,7 @@ export class Doggin {
           this.store.cancel(key);
           if (!signal.aborted) {
             this.#requests.expired += 1;
-            await reply('O tempo de espera do pedido acabou. Envie a mídia de novo.');
+            await sendText('O tempo de espera do pedido acabou. Envie a mídia de novo.');
           }
           return;
         }
@@ -218,12 +218,12 @@ export class Doggin {
       },
     });
     if (enqueued !== 'accepted') {
-      if (enqueued !== 'already_queued') this.#requests.saturated += 1;
+      this.#requests.saturated += 1;
       this.store.cancel(key);
-      await reply({
+      await sendText({
         full: 'A fila está cheia. Tente novamente em instantes.',
         chat_full: 'Esta conversa já tem vários pedidos na fila. Tente de novo em instantes.',
-        already_queued: 'Seu pedido anterior ainda está na fila.',
+        owner_full: 'Você atingiu o limite de pedidos na fila. Tente de novo quando um terminar.',
       }[enqueued]);
     } else {
       this.#requests.accepted += 1;

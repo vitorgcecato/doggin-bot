@@ -224,6 +224,47 @@ test('reage à mídia do grupo principal e informa a cota após cada figurinha d
   }
 });
 
+test('uma pessoa pode enviar três vídeos juntos no grupo principal', async t => {
+  const original = await whatsappMedia(video, 'video');
+  const allowDownload = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async () => {
+    await allowDownload.promise;
+    return new Response(original.encrypted);
+  });
+  const user = '5511000000000@s.whatsapp.net';
+  const group = '123@g.us';
+  const config = botConfig();
+  const store = new Store(':memory:');
+  store.setGroupSettings({ mainGroup: group, admin: null });
+  const bot = new Doggin(config, store);
+  const delivered = [];
+  const socket = {
+    user: { id: '5511999999999@s.whatsapp.net' },
+    sendMessage: async () => {},
+    waUploadToServer: async () => ({ mediaUrl: 'https://mmg.whatsapp.net/test-output', directPath: '/test-output' }),
+    relayMessage: async (_, content) => { delivered.push(content.stickerMessage.contextInfo.stanzaId); },
+  };
+  const connection = new AbortController();
+  const ids = ['video-1', 'video-2', 'video-3'];
+  try {
+    await Promise.all(ids.map(id => bot.receive(socket, {
+      key: { remoteJid: group, participant: user, id }, message: { videoMessage: original.content },
+    }, connection.signal)));
+    assert.equal(bot.status().conversion.accepted, 3);
+    assert.equal(bot.status().conversion.waiting, 2);
+    allowDownload.resolve();
+    await bot.idle();
+    assert.deepEqual(delivered, ids);
+    assert.deepEqual(store.history(user).map(row => row.format), ['soundSticker', 'soundSticker', 'soundSticker']);
+    assert.equal(store.used(user, config.dayFormat.format(Date.now())), 3);
+  } finally {
+    connection.abort();
+    allowDownload.resolve();
+    await bot.idle();
+    store.close();
+  }
+});
+
 test('envia figurinha sonora no privado ao pedir !fig em um vídeo citado', async t => {
   const original = await whatsappMedia(video, 'video');
   t.mock.method(globalThis, 'fetch', async () => new Response(original.encrypted));

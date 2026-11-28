@@ -90,6 +90,7 @@ export function readConfig(env = process.env) {
     workers: numberSetting(env, 'DOGGIN_WORKERS', 1, 1, 4),
     queueSize: numberSetting(env, 'DOGGIN_QUEUE_SIZE', 10, 1, 50),
     chatQueueSize: numberSetting(env, 'DOGGIN_CHAT_QUEUE_SIZE', 4, 1, 50),
+    userQueueSize: numberSetting(env, 'DOGGIN_USER_QUEUE_SIZE', 3, 1, 50),
     queueWaitMs: numberSetting(env, 'DOGGIN_QUEUE_WAIT_SECONDS', 45, 1, 120) * 1000,
     sendIntervalMs: numberSetting(env, 'DOGGIN_SEND_INTERVAL_MS', 1500, 100, 30_000),
     chatIntervalMs: numberSetting(env, 'DOGGIN_CHAT_INTERVAL_MS', 3000, 100, 60_000),

@@ -6,7 +6,8 @@ interface Job {
 
 export class Queue {
   readonly #waiting: Job[] = [];
-  readonly #owners = new Set<string>();
+  readonly #owners = new Map<string, number>();
+  readonly #runningOwners = new Set<string>();
   readonly #chats = new Map<string, number>();
   readonly #idleListeners = new Set<() => void>();
   #working = 0;
@@ -16,6 +17,7 @@ export class Queue {
     private readonly maxWaiting: number,
     private readonly onError: (error: unknown) => void,
     private readonly maxPerChat = Infinity,
+    private readonly maxPerOwner = 1,
   ) {}
 
   get size() {
@@ -23,23 +25,32 @@ export class Queue {
   }
 
   add(job: Job) {
-    if (job.owner !== undefined && this.#owners.has(job.owner)) return 'already_queued';
-    if (this.#waiting.length >= this.maxWaiting) return 'full';
+    const owned = job.owner === undefined ? 0 : this.#owners.get(job.owner) ?? 0;
+    if (owned >= this.maxPerOwner) return 'owner_full';
+    const canStart = this.#working < this.workers && this.#ownerIsAvailable(job);
+    if (!canStart && this.#waiting.length >= this.maxWaiting) return 'full';
     if (job.chat !== undefined) {
       const active = this.#chats.get(job.chat) ?? 0;
       if (active >= this.maxPerChat) return 'chat_full';
       this.#chats.set(job.chat, active + 1);
     }
     this.#waiting.push(job);
-    if (job.owner !== undefined) this.#owners.add(job.owner);
+    if (job.owner !== undefined) this.#owners.set(job.owner, owned + 1);
     this.#start();
     return 'accepted';
   }
 
+  #ownerIsAvailable(job: Job) {
+    return job.owner === undefined || !this.#runningOwners.has(job.owner);
+  }
+
   #start() {
     while (this.#working < this.workers && this.#waiting.length) {
-      const job = this.#waiting.shift()!;
+      const next = this.#waiting.findIndex(job => this.#ownerIsAvailable(job));
+      if (next === -1) return;
+      const [job] = this.#waiting.splice(next, 1);
       this.#working += 1;
+      if (job.owner !== undefined) this.#runningOwners.add(job.owner);
       void this.#run(job);
     }
   }
@@ -51,7 +62,12 @@ export class Queue {
       this.onError(error);
     } finally {
       this.#working -= 1;
-      if (job.owner !== undefined) this.#owners.delete(job.owner);
+      if (job.owner !== undefined) {
+        this.#runningOwners.delete(job.owner);
+        const pending = (this.#owners.get(job.owner) ?? 1) - 1;
+        if (pending === 0) this.#owners.delete(job.owner);
+        else this.#owners.set(job.owner, pending);
+      }
       if (job.chat !== undefined) {
         const active = (this.#chats.get(job.chat) ?? 1) - 1;
         if (active === 0) this.#chats.delete(job.chat);

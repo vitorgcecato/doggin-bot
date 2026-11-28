@@ -285,18 +285,24 @@ test('duas instâncias não conseguem abrir a mesma sessão', async () => {
   }
 });
 
-test('a fila impede duas conversões do mesmo usuário e mantém a ordem', async () => {
+test('a fila mantém a ordem por pessoa e usa o worker livre para outra pessoa', async () => {
   const errors = [];
-  const queue = new Queue(1, 1, error => errors.push(error));
+  const queue = new Queue(2, 2, error => errors.push(error), 4, 3);
   const release = Promise.withResolvers();
   const order = [];
-  assert.equal(queue.add({ owner: 'a', run: async () => { await release.promise; order.push('a'); } }), 'accepted');
-  assert.equal(queue.add({ owner: 'a', run: async () => order.push('erro') }), 'already_queued');
-  assert.equal(queue.add({ owner: 'b', run: async () => order.push('b') }), 'accepted');
-  assert.equal(queue.add({ owner: 'c', run: async () => order.push('erro') }), 'full');
-  release.resolve();
-  await queue.idle();
-  assert.deepEqual(order, ['a', 'b']);
+  try {
+    assert.equal(queue.add({ owner: 'a', run: async () => { order.push('a1'); await release.promise; } }), 'accepted');
+    assert.equal(queue.add({ owner: 'a', run: async () => { order.push('a2'); } }), 'accepted');
+    assert.equal(queue.add({ owner: 'a', run: async () => { order.push('a3'); } }), 'accepted');
+    assert.equal(queue.add({ owner: 'a', run: async () => { order.push('erro'); } }), 'owner_full');
+    assert.equal(queue.add({ owner: 'b', run: async () => { order.push('b1'); } }), 'accepted');
+    assert.equal(queue.add({ owner: 'c', run: async () => { order.push('erro'); } }), 'full');
+    assert.deepEqual(order, ['a1', 'b1']);
+  } finally {
+    release.resolve();
+    await queue.idle();
+  }
+  assert.deepEqual(order, ['a1', 'b1', 'a2', 'a3']);
   assert.deepEqual(errors, []);
 });
 

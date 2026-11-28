@@ -119,13 +119,14 @@ Mantenha `DOGGIN_DATA_DIR=./data` para usar o volume `doggin-data`. Caso o Whats
 
 ## Filas e capacidade
 
-O bot responde a comandos recebidos. A fila de conversão limita os pedidos em memória e mantém um pedido em andamento por pessoa. A fila de envio serializa respostas de texto e figurinhas, com uma resposta de texto pendente por conversa e vagas reservadas para resultados de mídia.
+O bot aceita até três pedidos simultâneos da mesma pessoa por padrão e processa um de cada vez, na ordem da fila. A fila de envio serializa respostas de texto e figurinhas, com uma resposta de texto pendente por conversa e vagas reservadas para resultados de mídia.
 
 | Ajuste no `.env` | Padrão | O que controla |
 | --- | ---: | --- |
 | `DOGGIN_WORKERS` | 1 | Conversões em andamento, até a entrega do resultado |
 | `DOGGIN_QUEUE_SIZE` | 10 | Conversões aguardando uma vaga |
 | `DOGGIN_CHAT_QUEUE_SIZE` | 4 | Conversões em andamento ou em espera por conversa |
+| `DOGGIN_USER_QUEUE_SIZE` | 3 | Conversões em andamento ou em espera por pessoa |
 | `DOGGIN_QUEUE_WAIT_SECONDS` | 45 | Prazo para iniciar cada etapa depois de entrar na fila |
 | `DOGGIN_SEND_INTERVAL_MS` | 1500 | Intervalo mínimo entre tentativas de envio do número |
 | `DOGGIN_CHAT_INTERVAL_MS` | 3000 | Intervalo mínimo entre tentativas na mesma conversa |
