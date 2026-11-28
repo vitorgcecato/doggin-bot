@@ -71,7 +71,7 @@ O bot usa `data/doggin.sqlite` no volume `doggin-data` do Latitude. Esse banco g
 
 Na seção **Grupos** do painel, escolha o grupo principal e informe o seu número de administrador. Fotos, GIFs e vídeos enviados ao grupo principal viram figurinhas automaticamente. Cada participante usa a própria cota. Os grupos definidos em `DOGGIN_FREE_GROUPS` também aceitam os comandos. O comando `!grupo id` mostra o ID em um grupo liberado.
 
-Vídeos com faixa de áudio geram figurinhas sonoras por padrão. Vídeos sem faixa de áudio e GIFs geram figurinhas animadas.
+Vídeos com faixa de áudio geram figurinhas sonoras de até 10 segundos por padrão. Use `DOGGIN_SOUND_MAX_SECONDS` para ajustar esse limite. Vídeos sem faixa de áudio e GIFs geram figurinhas animadas.
 
 O Doggin fica em silêncio no privado do Básico e em grupos sem acesso, inclusive para comandos de ajuda e consulta de plano. Ao ser adicionado a outro grupo, ele registra quem o adicionou e verifica se é o administrador ou se tem Pro ativo. A permissão é conferida antes do envio. Números bloqueados ficam sem resposta no privado e nos grupos.
 

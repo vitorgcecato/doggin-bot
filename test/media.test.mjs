@@ -18,6 +18,7 @@ const config = {
   ffprobe: process.env.FFPROBE_PATH || 'ffprobe',
   maxInputBytes: 16 * 1024 * 1024,
   maxSeconds: 2,
+  soundMaxSeconds: 2,
 };
 const botConfig = (env = {}) => readConfig({ DOGGIN_SEND_INTERVAL_MS: '100', DOGGIN_CHAT_INTERVAL_MS: '100', ...env });
 let dir;
@@ -97,6 +98,23 @@ test('o som nativo gera uma faixa Opus sincronizada com a animação', async () 
     for (let i = 0; i < samples.length; i += 2) peak = Math.max(peak, Math.abs(samples.readInt16LE(i)));
     assert.ok(peak > 512, 'O tom de teste precisa estar presente no áudio decodificado');
   }
+});
+
+test('uma figurinha sonora pode ter dez segundos de áudio e animação', async () => {
+  const file = join(dir, 'long-video.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=15:d=12',
+    '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=12',
+    '-c:v', 'libx264', '-threads', '1', '-c:a', 'aac', '-shortest', file,
+  ], { timeout: 10_000 });
+  const result = await convertMedia(await readFile(file), { mode: 'sticker', preferAudio: true }, readConfig({}));
+  assert.equal(result.kind, 'soundSticker');
+  assert.ok(result.durationMs >= 9_990 && result.durationMs <= 10_000, `A animação durou ${result.durationMs} ms`);
+  assert.equal(webpDuration(result.webp), result.durationMs);
+  assert.ok(result.webp.length <= 500_000);
+  const { streams, format } = await probe('long-sound.ogg', result.opus);
+  assert.equal(streams[0].codec_name, 'opus');
+  assert.ok(Math.abs(Number(format.duration) - 10) < 0.1);
 });
 
 test('o modo de compatibilidade produz um MP4 quadrado com áudio', async () => {
@@ -277,7 +295,7 @@ test('envia figurinha sonora no privado ao pedir !fig em um vídeo citado', asyn
   const user = '5511000000000@s.whatsapp.net';
   const store = new Store(':memory:');
   store.grantPlus(user, 30);
-  const bot = new Doggin(botConfig({ DOGGIN_MAX_SECONDS: '2' }), store);
+  const bot = new Doggin(botConfig({ DOGGIN_SOUND_MAX_SECONDS: '2' }), store);
   const types = [];
   const wire = [];
   const reactions = [];

@@ -18,7 +18,7 @@ export type Result =
   | { kind: 'soundSticker'; webp: Buffer; opus: Buffer; durationMs: number }
   | { kind: 'soundVideo'; video: Buffer };
 
-type Tools = Pick<Config, 'ffmpeg' | 'ffprobe' | 'maxInputBytes' | 'maxSeconds'>;
+type Tools = Pick<Config, 'ffmpeg' | 'ffprobe' | 'maxInputBytes' | 'maxSeconds' | 'soundMaxSeconds'>;
 type Conversion = { mode: 'sticker' | SoundMode; preferAudio?: boolean; signal?: AbortSignal };
 type Probe = {
   format?: { format_name?: string };
@@ -82,7 +82,8 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     await writeFile(source, input, { mode: 0o600, signal });
     const { staticImage, audio } = await probe(source, config, signal);
     const mode = request.mode === 'sticker' && request.preferAudio && !staticImage && audio ? 'native' : request.mode;
-    const seconds = mode === 'sticker' ? config.maxSeconds : Math.min(config.maxSeconds, 5);
+    const maximum = mode === 'native' ? config.soundMaxSeconds : config.maxSeconds;
+    const seconds = mode === 'video' ? Math.min(maximum, 5) : maximum;
     const run = async (args: string[]) => {
       try {
         await exec(config.ffmpeg, [

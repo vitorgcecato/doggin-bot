@@ -87,6 +87,7 @@ export function readConfig(env = process.env) {
     freeQuota: numberSetting(env, 'DOGGIN_FREE_QUOTA', 3, 1, 100),
     maxInputBytes: numberSetting(env, 'DOGGIN_MAX_INPUT_MB', 16, 1, 32) * 1024 ** 2,
     maxSeconds: numberSetting(env, 'DOGGIN_MAX_SECONDS', 8, 1, 10),
+    soundMaxSeconds: numberSetting(env, 'DOGGIN_SOUND_MAX_SECONDS', 10, 1, 10),
     workers: numberSetting(env, 'DOGGIN_WORKERS', 1, 1, 4),
     queueSize: numberSetting(env, 'DOGGIN_QUEUE_SIZE', 10, 1, 50),
     chatQueueSize: numberSetting(env, 'DOGGIN_CHAT_QUEUE_SIZE', 4, 1, 50),
