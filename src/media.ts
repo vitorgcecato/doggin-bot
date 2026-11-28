@@ -11,10 +11,10 @@ const audioSampleRate = 48_000;
 const formats = 'png_pipe,apng,jpeg_pipe,webp_pipe,gif,mov,matroska,webm';
 const safeInput = ['-protocol_whitelist', 'file,pipe', '-format_whitelist', formats, '-max_alloc', '268435456'];
 const videoFit = 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1';
-const stickerCrop = [
-  "crop=w='max(1,min(iw,ih/sar))':h='max(1,min(ih,iw*sar))':exact=1",
-  'scale=512:512:flags=lanczos', 'format=rgba', 'setsar=1',
-].join(',');
+const squareCrop = "crop=w='max(1,min(iw,ih/sar))':h='max(1,min(ih,iw*sar))':exact=1";
+const animationProfiles = [[15, 78], [12, 64], [10, 50], [8, 36], [6, 22], [5, 12]] as const;
+// FPS, qualidade WebP e resolução antes de ampliar para o quadrado de 512 px.
+const longSoundProfiles = [[8, 30, 256], [4, 14, 176], [2, 8, 128]] as const;
 
 export class MediaError extends Error {}
 
@@ -26,9 +26,17 @@ export type Result =
 type Tools = Pick<Config, 'ffmpeg' | 'ffprobe' | 'maxInputBytes' | 'maxSeconds' | 'soundMaxSeconds'>;
 type Conversion = { mode: 'sticker' | SoundMode; preferAudio?: boolean; signal?: AbortSignal };
 type Probe = {
-  format?: { format_name?: string };
-  streams?: Array<{ codec_type: string; width?: number; height?: number; disposition?: { attached_pic?: number } }>;
+  format?: { format_name?: string; duration?: string };
+  streams?: Array<{
+    codec_type: string; width?: number; height?: number; duration?: string; disposition?: { attached_pic?: number };
+  }>;
 };
+
+function stickerCrop(detail = size) {
+  const scale = `scale=${detail}:${detail}:flags=lanczos`;
+  const resize = detail === size ? scale : `${scale},scale=${size}:${size}:flags=bilinear`;
+  return `${squareCrop},${resize},format=rgba,setsar=1`;
+}
 
 export async function checkMediaTools(config: Tools) {
   const options = { timeout: 8_000, maxBuffer: 256 * 1024 };
@@ -58,7 +66,12 @@ async function probe(input: string, config: Tools, signal: AbortSignal) {
     throw new MediaError('Envie uma imagem ou vídeo com até 16 megapixels por quadro.');
   }
   const staticImage = ['png_pipe', 'jpeg_pipe', 'webp_pipe'].includes(info.format?.format_name ?? '');
-  return { staticImage, audio: info.streams?.some(stream => stream.codec_type === 'audio') ?? false };
+  const videoSeconds = Number(picture?.duration ?? info.format?.duration);
+  return {
+    staticImage,
+    audio: info.streams?.some(stream => stream.codec_type === 'audio') ?? false,
+    videoSeconds: videoSeconds > 0 ? videoSeconds : undefined,
+  };
 }
 
 /** Soma a duração dos quadros no WebP gerado para sincronizar o áudio. */
@@ -85,7 +98,7 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
   try {
     const source = join(temp, 'input');
     await writeFile(source, input, { mode: 0o600, signal });
-    const { staticImage, audio } = await probe(source, config, signal);
+    const { staticImage, audio, videoSeconds } = await probe(source, config, signal);
     const mode = request.mode === 'sticker' && request.preferAudio && !staticImage && audio ? 'native' : request.mode;
     const maximum = mode === 'native' ? config.soundMaxSeconds : config.maxSeconds;
     const seconds = mode === 'video' ? Math.min(maximum, 5) : maximum;
@@ -118,7 +131,7 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     if (staticImage) {
       for (const quality of [85, 65, 45, 25, 10]) {
         await run([
-          '-map', '0:V:0', '-an', '-sn', '-dn', '-vf', stickerCrop, '-frames:v', '1',
+          '-map', '0:V:0', '-an', '-sn', '-dn', '-vf', stickerCrop(), '-frames:v', '1',
           '-c:v', 'libwebp', '-compression_level', '4', '-quality', String(quality), path,
         ]);
         const webp = await readFile(path, { signal });
@@ -127,22 +140,23 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
       throw new MediaError('A foto ficou grande demais para uma figurinha. Tente uma imagem mais simples.');
     }
 
+    const longSound = mode === 'native' && Math.min(seconds, videoSeconds ?? seconds) > 10;
     const loopCount = mode === 'native' ? '1' : '0';
-    const encodeAnimation = async (fps: number, quality: number, codec: 'libwebp_anim' | 'libwebp') => {
+    const encodeAnimation = async (fps: number, quality: number, detail: number | undefined, codec: 'libwebp_anim' | 'libwebp') => {
       const frames = 'fps=' + fps + (mode === 'native' ? ':start_time=0' : '');
       await run([
-        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds), '-vf', frames + ',' + stickerCrop,
-        '-c:v', codec, '-compression_level', '4', '-quality', String(quality), '-loop', loopCount, path,
+        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds), '-vf', frames + ',' + stickerCrop(detail),
+        '-c:v', codec, '-compression_level', longSound ? '2' : '4', '-quality', String(quality), '-loop', loopCount, path,
       ]);
       return readFile(path, { signal });
     };
-    for (const [fps, quality] of [[15, 78], [12, 64], [10, 50], [8, 36], [6, 22], [5, 12]]) {
-      let webp = await encodeAnimation(fps, quality, 'libwebp_anim');
+    for (const [fps, quality, detail] of longSound ? longSoundProfiles : animationProfiles) {
+      let webp = await encodeAnimation(fps, quality, detail, 'libwebp_anim');
       if (webp.length > 500_000) continue;
       let durationMs = webpDuration(webp);
       if (mode === 'native' && durationMs === 0) {
         // libwebp_anim pode condensar uma cena parada em uma imagem estática.
-        webp = await encodeAnimation(fps, quality, 'libwebp');
+        webp = await encodeAnimation(fps, quality, detail, 'libwebp');
         if (webp.length > 500_000) continue;
         durationMs = webpDuration(webp);
       }

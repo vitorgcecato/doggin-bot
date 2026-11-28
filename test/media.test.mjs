@@ -73,7 +73,7 @@ function animationLoops(webp) {
 async function decodedSamples(name) {
   const { stdout } = await exec(config.ffmpeg, [
     '-v', 'error', '-i', join(dir, name), '-map', '0:a:0', '-f', 's16le', 'pipe:1',
-  ], { encoding: 'buffer' });
+  ], { encoding: 'buffer', maxBuffer: 3 * 1024 * 1024 });
   return stdout;
 }
 
@@ -143,14 +143,15 @@ test('o áudio que passa do final do vídeo termina com o ciclo da figurinha', a
   assert.equal((await decodedSamples('audio-trimmed.ogg')).length / 2, result.durationMs * 48);
 });
 
-test('uma figurinha sonora pode ter dez segundos de áudio e animação', async () => {
+test('uma figurinha sonora respeita o limite configurado de dez segundos', async () => {
   const file = join(dir, 'long-video.mp4');
   await exec(config.ffmpeg, [
     '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=15:d=12',
     '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=12',
     '-c:v', 'libx264', '-threads', '1', '-c:a', 'aac', '-shortest', file,
   ], { timeout: 10_000 });
-  const result = await convertMedia(await readFile(file), { mode: 'sticker', preferAudio: true }, readConfig({}));
+  const result = await convertMedia(await readFile(file), { mode: 'sticker', preferAudio: true },
+    readConfig({ DOGGIN_SOUND_MAX_SECONDS: '10' }));
   assert.equal(result.kind, 'soundSticker');
   assert.ok(result.durationMs >= 9_990 && result.durationMs <= 10_000, `A animação durou ${result.durationMs} ms`);
   assert.equal(webpDuration(result.webp), result.durationMs);
@@ -158,6 +159,31 @@ test('uma figurinha sonora pode ter dez segundos de áudio e animação', async 
   const { streams, format } = await probe('long-sound.ogg', result.opus);
   assert.equal(streams[0].codec_name, 'opus');
   assert.ok(Math.abs(Number(format.duration) - 10) < 0.1);
+});
+
+test('uma figurinha sonora de 30 segundos cabe em 500 KB com áudio e animação sincronizados', async () => {
+  const file = join(dir, 'extended-video.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24:d=32',
+    '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=32',
+    '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-crf', '29', '-c:a', 'aac', '-shortest', file,
+  ], { timeout: 10_000 });
+  const result = await convertMedia(await readFile(file), { mode: 'sticker', preferAudio: true }, readConfig({}));
+  assert.equal(result.kind, 'soundSticker');
+  assert.equal(result.durationMs, 30_000);
+  assert.equal(webpDuration(result.webp), result.durationMs);
+  assert.equal(animationLoops(result.webp), 1);
+  assert.ok(result.webp.length <= 500_000);
+  assert.equal(result.webp.toString('ascii', 12, 16), 'VP8X');
+  assert.deepEqual([result.webp.readUIntLE(24, 3) + 1, result.webp.readUIntLE(27, 3) + 1], [512, 512]);
+  await writeFile(join(dir, 'extended-sound.ogg'), result.opus);
+  const samples = await decodedSamples('extended-sound.ogg');
+  assert.equal(samples.length / 2, result.durationMs * 48);
+  let peak = 0;
+  for (let i = samples.length - 9600; i < samples.length; i += 2) {
+    peak = Math.max(peak, Math.abs(samples.readInt16LE(i)));
+  }
+  assert.ok(peak > 512, 'O tom de teste precisa continuar presente no fim do áudio');
 });
 
 test('o modo de compatibilidade produz um MP4 quadrado com áudio', async () => {
