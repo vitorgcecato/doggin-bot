@@ -39,7 +39,7 @@ Escaneie o QR e use a conversa consigo mesmo. Nesse teste a sessão e o SQLite f
 
 | Comando padrão | O que faz |
 | --- | --- |
-| `!fig` ou `!sticker` | Cria uma figurinha de foto, GIF ou vídeo, incluindo a faixa de áudio quando o vídeo tiver uma |
+| `!fig`, `!sticker` ou `!crop` | Cria uma figurinha quadrada de foto, GIF ou vídeo, incluindo a faixa de áudio quando o vídeo tiver uma |
 | `!som` | Usa o som do vídeo na figurinha animada |
 | `!som video` | Envia um MP4 quadrado com áudio |
 | `!ajuda` | Mostra os comandos configurados |
@@ -71,7 +71,7 @@ O bot usa `data/doggin.sqlite` no volume `doggin-data` do Latitude. Esse banco g
 
 Na seção **Grupos** do painel, escolha o grupo principal e informe o seu número de administrador. Fotos, GIFs e vídeos enviados ao grupo principal viram figurinhas automaticamente. Cada participante usa a própria cota. Os grupos definidos em `DOGGIN_FREE_GROUPS` também aceitam os comandos. O comando `!grupo id` mostra o ID em um grupo liberado.
 
-Vídeos com faixa de áudio geram figurinhas sonoras de até 10 segundos por padrão. Use `DOGGIN_SOUND_MAX_SECONDS` para ajustar esse limite. Vídeos sem faixa de áudio e GIFs geram figurinhas animadas.
+As figurinhas usam recorte central para preencher o quadrado de 512 por 512. Vídeos com faixa de áudio geram figurinhas sonoras de até 10 segundos por padrão, com um ciclo de animação e áudio sincronizado. Use `DOGGIN_SOUND_MAX_SECONDS` para ajustar esse limite. Vídeos sem faixa de áudio e GIFs geram figurinhas animadas.
 
 O Doggin fica em silêncio no privado do Básico e em grupos sem acesso, inclusive para comandos de ajuda e consulta de plano. Ao ser adicionado a outro grupo, ele registra quem o adicionou e verifica se é o administrador ou se tem Pro ativo. A permissão é conferida antes do envio. Números bloqueados ficam sem resposta no privado e nos grupos.
 

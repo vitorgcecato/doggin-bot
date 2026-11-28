@@ -19,6 +19,9 @@ test('permite personalizar prefixo e aliases sem sobreposição', () => {
   assert.deepEqual(parseCommand('.FIGURINHA', config), { command: 'sticker', args: [] });
   assert.deepEqual(parseCommand('.som video', config), { command: 'sound', args: ['video'] });
   assert.equal(parseCommand('!fig', config), undefined);
+  assert.deepEqual(parseCommand('!crop', readConfig({})), { command: 'sticker', args: [] });
+  assert.deepEqual(parseCommand('.crop', config), { command: 'sticker', args: [] });
+  assert.deepEqual(parseCommand('!crop', readConfig({ DOGGIN_SOUND_COMMAND: 'crop' })), { command: 'sound', args: [] });
   assert.throws(() => readConfig({ DOGGIN_STICKER_COMMAND: 'som' }), /mais de uma definição/);
 });
 

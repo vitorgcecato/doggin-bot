@@ -57,6 +57,7 @@ export function readConfig(env = process.env) {
     }
     labels[key] = prefix + names[0];
   }
+  if (!commands.has('crop')) commands.set('crop', 'sticker');
 
   const soundMode = env.DOGGIN_SOUND_MODE?.trim() || 'native';
   if (soundMode !== 'native' && soundMode !== 'video') throw new Error('DOGGIN_SOUND_MODE deve ser native ou video.');

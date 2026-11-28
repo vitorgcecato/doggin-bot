@@ -7,9 +7,14 @@ import type { Config, SoundMode } from './config.js';
 
 const exec = promisify(execFile);
 const size = 512;
+const audioSampleRate = 48_000;
 const formats = 'png_pipe,apng,jpeg_pipe,webp_pipe,gif,mov,matroska,webm';
 const safeInput = ['-protocol_whitelist', 'file,pipe', '-format_whitelist', formats, '-max_alloc', '268435456'];
-const fit = 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1';
+const videoFit = 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1';
+const stickerCrop = [
+  "crop=w='max(1,min(iw,ih/sar))':h='max(1,min(ih,iw*sar))':exact=1",
+  'scale=512:512:flags=lanczos', 'format=rgba', 'setsar=1',
+].join(',');
 
 export class MediaError extends Error {}
 
@@ -103,7 +108,7 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
       const path = join(temp, 'reaction.mp4');
       await run([
         '-map', '0:V:0', '-map', '0:a:0', '-sn', '-dn', '-t', String(seconds),
-        '-vf', 'fps=24,' + fit, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '2',
+        '-vf', 'fps=24,' + videoFit, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '2',
         '-preset', 'veryfast', '-crf', '25', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', path,
       ]);
       return { kind: 'soundVideo', video: await readFile(path, { signal }) };
@@ -113,7 +118,7 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
     if (staticImage) {
       for (const quality of [85, 65, 45, 25, 10]) {
         await run([
-          '-map', '0:V:0', '-an', '-sn', '-dn', '-vf', fit, '-frames:v', '1',
+          '-map', '0:V:0', '-an', '-sn', '-dn', '-vf', stickerCrop, '-frames:v', '1',
           '-c:v', 'libwebp', '-compression_level', '4', '-quality', String(quality), path,
         ]);
         const webp = await readFile(path, { signal });
@@ -122,10 +127,12 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
       throw new MediaError('A foto ficou grande demais para uma figurinha. Tente uma imagem mais simples.');
     }
 
+    const loopCount = mode === 'native' ? '1' : '0';
     const encodeAnimation = async (fps: number, quality: number, codec: 'libwebp_anim' | 'libwebp') => {
+      const frames = 'fps=' + fps + (mode === 'native' ? ':start_time=0' : '');
       await run([
-        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds), '-vf', 'fps=' + fps + ',' + fit,
-        '-c:v', codec, '-compression_level', '4', '-quality', String(quality), '-loop', '0', path,
+        '-map', '0:V:0', '-an', '-sn', '-dn', '-t', String(seconds), '-vf', frames + ',' + stickerCrop,
+        '-c:v', codec, '-compression_level', '4', '-quality', String(quality), '-loop', loopCount, path,
       ]);
       return readFile(path, { signal });
     };
@@ -146,9 +153,11 @@ export async function convertMedia(input: Buffer, request: Conversion, config: T
       if (durationMs === 0) throw new MediaError('Envie um vídeo um pouco mais longo para criar a figurinha com som.');
 
       const audioPath = join(temp, 'sound.ogg');
+      const samples = durationMs * (audioSampleRate / 1000);
+      const audioFilter = `aresample=${audioSampleRate}:async=1:first_pts=0,apad,atrim=end_sample=${samples}`;
       await run([
-        '-map', '0:a:0', '-vn', '-sn', '-dn', '-af', 'apad', '-t', String(durationMs / 1000),
-        '-c:a', 'libopus', '-b:a', '32k', '-ar', '48000', '-ac', '1', audioPath,
+        '-map', '0:a:0', '-vn', '-sn', '-dn', '-af', audioFilter,
+        '-c:a', 'libopus', '-b:a', '32k', '-ar', String(audioSampleRate), '-ac', '1', audioPath,
       ]);
       return { kind: 'soundSticker', webp, opus: await readFile(audioPath, { signal }), durationMs };
     }

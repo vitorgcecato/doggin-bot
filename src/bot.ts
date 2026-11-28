@@ -132,11 +132,14 @@ export class Doggin {
       ? quota(this.config.dayFormat.format(Date.now())) : undefined;
 
     if (command === 'help') {
+      const crop = this.config.prefix + 'crop';
+      const sticker = labels.sticker !== crop && this.config.commands.get('crop') === 'sticker'
+        ? labels.sticker + ' ou ' + crop : labels.sticker;
       await reply([
         '*Doggin* 🐾',
         this.store.isMainGroup(chat) ? 'As mídias enviadas aqui viram figurinhas automaticamente.'
           : 'Envie uma mídia com o comando na legenda ou responda a uma mídia.',
-        labels.sticker + ' · Figurinha de foto, GIF ou vídeo',
+        sticker + ' · Figurinha quadrada de foto, GIF ou vídeo',
         labels.sound + ' · Figurinha de vídeo com áudio',
         labels.sound + ' video · Reação com áudio em MP4',
         labels.plan + ' · Seu plano e sua cota',

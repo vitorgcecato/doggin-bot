@@ -62,14 +62,41 @@ async function probe(name, bytes) {
   return JSON.parse(stdout);
 }
 
-test('foto vira WebP de 512 por 512 abaixo de 100 KB', async () => {
-  const result = await convertMedia(image, { mode: 'sticker' }, config);
+function animationLoops(webp) {
+  for (let offset = 12; offset + 8 <= webp.length;) {
+    const length = webp.readUInt32LE(offset + 4);
+    if (webp.toString('ascii', offset, offset + 4) === 'ANIM') return webp.readUInt16LE(offset + 12);
+    offset += 8 + length + (length % 2);
+  }
+}
+
+async function decodedSamples(name) {
+  const { stdout } = await exec(config.ffmpeg, [
+    '-v', 'error', '-i', join(dir, name), '-map', '0:a:0', '-f', 's16le', 'pipe:1',
+  ], { encoding: 'buffer' });
+  return stdout;
+}
+
+test('foto retangular preenche o quadrado de 512 por 512 abaixo de 100 KB', async () => {
+  const landscape = join(dir, 'landscape.png');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=96x48',
+    '-vf', 'drawbox=x=24:y=0:w=48:h=48:color=lime:t=fill', '-frames:v', '1', '-threads', '1', landscape,
+  ]);
+  const result = await convertMedia(await readFile(landscape), { mode: 'sticker' }, config);
   assert.equal(result.kind, 'sticker');
   assert.equal(result.animated, false);
   assert.ok(result.webp.length < 100_000);
   const { streams } = await probe('photo.webp', result.webp);
   assert.equal(streams[0].codec_name, 'webp');
   assert.deepEqual([streams[0].width, streams[0].height], [512, 512]);
+  const { stdout: corner } = await exec(config.ffmpeg, [
+    '-v', 'error', '-i', join(dir, 'photo.webp'), '-vf', 'crop=2:2:0:0',
+    '-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', 'pipe:1',
+  ], { encoding: 'buffer' });
+  assert.ok(corner[1] > 200);
+  assert.ok(corner[0] < 50);
+  assert.equal(corner[3], 255);
 });
 
 test('GIF e vídeo sem faixa de áudio viram WebP animado abaixo de 500 KB', async () => {
@@ -80,6 +107,7 @@ test('GIF e vídeo sem faixa de áudio viram WebP animado abaixo de 500 KB', asy
     assert.ok(result.webp.length < 500_000);
     assert.ok(webpDuration(result.webp) > 800);
     assert.ok(webpDuration(result.webp) <= 2100);
+    assert.equal(animationLoops(result.webp), 0);
   }
 });
 
@@ -88,16 +116,31 @@ test('o som nativo gera uma faixa Opus sincronizada com a animação', async () 
     const result = await convertMedia(source, request, config);
     assert.equal(result.kind, 'soundSticker');
     assert.equal(result.durationMs, webpDuration(result.webp));
+    assert.equal(animationLoops(result.webp), 1);
     const { streams, format } = await probe('sound.ogg', result.opus);
     assert.equal(streams[0].codec_name, 'opus');
     assert.ok(Math.abs(Number(format.duration) - result.durationMs / 1000) < 0.1);
-    const { stdout: samples } = await exec(config.ffmpeg, [
-      '-v', 'error', '-i', join(dir, 'sound.ogg'), '-map', '0:a:0', '-f', 's16le', 'pipe:1',
-    ], { encoding: 'buffer' });
+    const samples = await decodedSamples('sound.ogg');
+    assert.equal(samples.length / 2, result.durationMs * 48);
     let peak = 0;
     for (let i = 0; i < samples.length; i += 2) peak = Math.max(peak, Math.abs(samples.readInt16LE(i)));
     assert.ok(peak > 512, 'O tom de teste precisa estar presente no áudio decodificado');
   }
+});
+
+test('o áudio que passa do final do vídeo termina com o ciclo da figurinha', async () => {
+  const file = join(dir, 'audio-longer.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=15:d=2',
+    '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=4',
+    '-c:v', 'libx264', '-threads', '1', '-c:a', 'aac', file,
+  ], { timeout: 10_000 });
+  const result = await convertMedia(await readFile(file), { mode: 'native' }, readConfig({}));
+  assert.equal(result.kind, 'soundSticker');
+  assert.ok(result.durationMs >= 1_990 && result.durationMs <= 2_010);
+  assert.equal(animationLoops(result.webp), 1);
+  await writeFile(join(dir, 'audio-trimmed.ogg'), result.opus);
+  assert.equal((await decodedSamples('audio-trimmed.ogg')).length / 2, result.durationMs * 48);
 });
 
 test('uma figurinha sonora pode ter dez segundos de áudio e animação', async () => {
