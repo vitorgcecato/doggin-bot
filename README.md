@@ -40,8 +40,8 @@ Escaneie o QR e use a conversa consigo mesmo. Nesse teste a sessão e o SQLite f
 | Comando padrão | O que faz |
 | --- | --- |
 | `!fig`, `!sticker` ou `!crop` | Cria uma figurinha quadrada de foto, GIF ou vídeo, incluindo a faixa de áudio quando o vídeo tiver uma |
-| `!som` | Usa o som do vídeo na figurinha animada |
-| `!som video` | Envia um MP4 quadrado com áudio |
+| `!som` | Envia figurinha sonora para vídeos de até 10 segundos e MP4 com áudio para vídeos mais longos |
+| `!som video` | Envia um MP4 com áudio e enquadramento original |
 | `!ajuda` | Mostra os comandos configurados |
 | `!plano` | Consulta o plano e a cota disponível |
 | `!plano id` | Mostra o ID da própria conta na conversa privada para administração do plano |
@@ -57,7 +57,7 @@ DOGGIN_STICKER_COMMAND=st,figurinha
 DOGGIN_SOUND_COMMAND=audio,som
 ```
 
-Com esse exemplo, `.st` e `.figurinha` criam figurinhas comuns, e `.audio` e `.som` criam figurinhas sonoras.
+Com esse exemplo, `.st` e `.figurinha` criam figurinhas, e `.audio` e `.som` escolhem o formato de acordo com a duração do vídeo com áudio.
 
 ## Banco local e planos
 
@@ -69,9 +69,9 @@ O bot usa `data/doggin.sqlite` no volume `doggin-data` do Latitude. Esse banco g
 | Plus | Figurinhas ilimitadas nos grupos habilitados e na conversa privada. |
 | Pro | Benefícios do Plus e acesso nos grupos em que o assinante adiciona o Doggin. |
 
-Na seção **Grupos** do painel, escolha o grupo principal e informe o seu número de administrador. Fotos, GIFs e vídeos enviados ao grupo principal viram figurinhas automaticamente. Cada participante usa a própria cota. Os grupos definidos em `DOGGIN_FREE_GROUPS` também aceitam os comandos. O comando `!grupo id` mostra o ID em um grupo liberado.
+Na seção **Grupos** do painel, escolha o grupo principal e informe o seu número de administrador. Fotos, GIFs e vídeos enviados ao grupo principal recebem uma resposta automática. Cada participante usa a própria cota. Os grupos definidos em `DOGGIN_FREE_GROUPS` também aceitam os comandos. O comando `!grupo id` mostra o ID em um grupo liberado.
 
-As figurinhas usam recorte central para preencher o quadrado de 512 por 512. Figurinhas sonoras de mais de 30 segundos enquadram a imagem inteira com margens transparentes. Use `!crop` para preencher o quadrado nesses vídeos. A figurinha sonora pode ter até 2 minutos, com um ciclo de animação e áudio até o último quadro. Para caber em 500 KB, clipes longos podem ter menos quadros por segundo e menos detalhes. Use `DOGGIN_SOUND_MAX_SECONDS` para configurar o limite entre 1 e 120 segundos. Vídeos sem faixa de áudio e GIFs geram figurinhas animadas.
+As figurinhas usam recorte central para preencher o quadrado de 512 por 512. No grupo principal, vídeos com áudio de até 10 segundos viram figurinhas com o som até o último quadro. Vídeos com áudio mais longos voltam em MP4 para preservar a definição e a taxa de quadros. Use `!fig` ou `!crop` para pedir uma figurinha sonora de um vídeo longo. O limite de 500 KB pode reduzir os quadros e os detalhes nesse formato. Use `DOGGIN_SOUND_MAX_SECONDS` para configurar a duração máxima entre 1 e 120 segundos. Vídeos sem faixa de áudio e GIFs geram figurinhas animadas.
 
 O Doggin fica em silêncio no privado do Básico e em grupos sem acesso, inclusive para comandos de ajuda e consulta de plano. Ao ser adicionado a outro grupo, ele registra quem o adicionou e verifica se é o administrador ou se tem Pro ativo. A permissão é conferida antes do envio. Números bloqueados ficam sem resposta no privado e nos grupos.
 
@@ -99,7 +99,7 @@ Os comandos de plano concedem acesso local. A integração com o Mercado Pago se
 
 PNG, JPEG, WebP estático, GIF e vídeos MP4, MOV e WebM podem ser enviados como mídia ou documento. O bot reserva a cota ao aceitar a conversão e devolve a vaga se o pedido expirar ou falhar antes do envio.
 
-O modo `native` usa o formato de figurinha sonora sobre o Baileys. A reprodução depende da versão do WhatsApp do destinatário. O comando `!som video` envia um MP4 com o enquadramento original e áudio sincronizado, até a duração configurada para figurinhas sonoras. Para usar o MP4 por padrão no comando `!som`, defina `DOGGIN_SOUND_MODE=video`.
+O modo `native` usa o formato de figurinha sonora sobre o Baileys. A reprodução depende da versão do WhatsApp do destinatário. O comando `!som video` envia um MP4 com o enquadramento original e áudio sincronizado, até a duração configurada para vídeos com áudio. Defina `DOGGIN_SOUND_MODE=video` para que `!som` sempre envie MP4.
 
 ## Servidor local com Docker Compose
 

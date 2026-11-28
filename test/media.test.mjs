@@ -188,7 +188,7 @@ test('uma figurinha sonora de 30 segundos cabe em 500 KB com áudio e animação
   assert.ok(peak > 512, 'O tom de teste precisa continuar presente no fim do áudio');
 });
 
-test('vídeo longo preserva o enquadramento e o áudio até o último quadro, inclusive com metadados de cor reservados', async () => {
+test('figurinha longa preenche o quadrado e mantém o áudio até o último quadro mesmo com metadados de cor reservados', async () => {
   const file = join(dir, 'reserved-color.mp4');
   await exec(config.ffmpeg, [
     '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=12:d=75.25',
@@ -207,7 +207,7 @@ test('vídeo longo preserva o enquadramento e o áudio até o último quadro, in
   assert.equal(animationLoops(result.webp), 1);
   assert.ok(result.webp.length <= 500_000);
   assert.equal(result.webp.toString('ascii', 12, 16), 'VP8X');
-  assert.ok(result.webp[20] & 0x10, 'O quadrado precisa de transparência nas margens');
+  assert.deepEqual([result.webp.readUIntLE(24, 3) + 1, result.webp.readUIntLE(27, 3) + 1], [512, 512]);
   await writeFile(join(dir, 'reserved-sound.ogg'), result.opus);
   assert.equal((await decodedSamples('reserved-sound.ogg')).length / 2, result.durationMs * 48);
 });
@@ -249,6 +249,42 @@ async function whatsappMedia(input, type) {
     await rm(info.encFilePath, { force: true });
   }
 }
+
+test('o grupo principal e !som respondem vídeos longos com MP4 e !fig pede figurinha', async t => {
+  const file = join(dir, 'long-quality-input.mp4');
+  await exec(config.ffmpeg, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x160:r=25:d=11',
+    '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=11',
+    '-c:v', 'libx264', '-threads', '1', '-c:a', 'aac', '-shortest', file,
+  ], { timeout: 10_000 });
+  const original = await whatsappMedia(await readFile(file), 'video');
+  t.mock.method(globalThis, 'fetch', async () => new Response(original.encrypted));
+
+  const chat = '123@g.us';
+  const user = '5511000000000@s.whatsapp.net';
+  const store = new Store(':memory:');
+  store.setGroupSettings({ mainGroup: chat, admin: null });
+  const bot = new Doggin(botConfig({}), store);
+  const delivered = [];
+  const socket = {
+    user: { id: '5511999999999@s.whatsapp.net' },
+    sendMessage: async () => {},
+    waUploadToServer: async () => ({ mediaUrl: 'https://mmg.whatsapp.net/test-output', directPath: '/test-output' }),
+    relayMessage: async (_, content) => { delivered.push(content.videoMessage ? 'video' : 'sticker'); },
+  };
+  try {
+    for (const [id, caption] of [['auto', ''], ['som', '!som'], ['fig', '!fig']]) {
+      await bot.receive(socket, {
+        key: { remoteJid: chat, participant: user, id }, message: { videoMessage: { ...original.content, caption } },
+      }, new AbortController().signal);
+      await bot.idle();
+    }
+    assert.deepEqual(delivered, ['video', 'video', 'sticker']);
+  } finally {
+    await bot.idle();
+    store.close();
+  }
+});
 
 test('reage à mídia do grupo principal e informa a cota após cada figurinha do Básico', async t => {
   const originals = {

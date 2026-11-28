@@ -11,7 +11,7 @@ import { prepareReply } from './replies.js';
 import type { Plan, Store } from './store.js';
 
 type Media = NonNullable<ReturnType<typeof findMedia>>;
-type ConversionRequest = Pick<Parameters<typeof convertMedia>[1], 'mode' | 'crop'>;
+type ConversionRequest = Pick<Parameters<typeof convertMedia>[1], 'mode' | 'preferQuality'>;
 type CommandRequest = {
   chat: string; id: string; group: boolean;
   parsed: NonNullable<ReturnType<typeof parseCommand>>;
@@ -137,10 +137,10 @@ export class Doggin {
         ? labels.sticker + ' ou ' + crop : labels.sticker;
       await reply([
         '*Doggin* 🐾',
-        this.store.isMainGroup(chat) ? 'As mídias enviadas aqui viram figurinhas automaticamente.'
+        this.store.isMainGroup(chat) ? 'O Doggin responde automaticamente às mídias enviadas aqui.'
           : 'Envie uma mídia com o comando na legenda ou responda a uma mídia.',
         sticker + ' · Figurinha quadrada de foto, GIF ou vídeo',
-        labels.sound + ' · Figurinha de vídeo com áudio',
+        labels.sound + ' · Figurinha com áudio para vídeos curtos e MP4 para vídeos longos',
         labels.sound + ' video · MP4 com enquadramento original e áudio',
         labels.plan + ' · Seu plano e sua cota',
       ].join('\n'));
@@ -197,6 +197,7 @@ export class Doggin {
         await this.#send(() => socket.sendMessage(chat, { react: { text, key: reactionKey } }));
       }).catch(() => false);
     const mode = command === 'sticker' ? 'sticker' : video ? 'video' : this.config.soundMode;
+    const preferQuality = Boolean(automaticMedia) || command === 'sound';
     const queuedAt = performance.now();
     const enqueued = this.#queue.add({
       owner: user,
@@ -215,7 +216,7 @@ export class Doggin {
           }
           return;
         }
-        const plan = await this.#convert(socket, incoming, media, { mode, crop: parsed.crop },
+        const plan = await this.#convert(socket, incoming, media, { mode, preferQuality },
           { chat, destination, key, activity, access }, { react, reply }, signal);
         if (plan === 'basic' && !testing) await sendText(currentQuota, 'media').catch(() => false);
       },

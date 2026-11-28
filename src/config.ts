@@ -109,6 +109,5 @@ export function parseCommand(value: string, config: Pick<Config, 'prefix' | 'com
   if (!text.startsWith(config.prefix)) return;
   const [name, ...words] = text.slice(config.prefix.length).trim().toLocaleLowerCase('pt-BR').split(/\s+/u);
   const command = config.commands.get(name);
-  if (name === 'crop' && command === 'sticker') return { command, args: words, crop: true };
   if (command) return { command, args: words };
 }
