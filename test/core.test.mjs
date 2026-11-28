@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { encodeWAMessage, proto, unpadRandomMax16 } from '@whiskeysockets/baileys';
 import { readConfig, parseCommand } from '../dist/config.js';
+import { Doggin } from '../dist/bot.js';
 import { Store, lockSession } from '../dist/store.js';
 import { Queue } from '../dist/queue.js';
 import { Outbox } from '../dist/outbox.js';
@@ -22,6 +23,8 @@ test('permite personalizar prefixo e aliases sem sobreposição', () => {
   assert.deepEqual(parseCommand('!crop', readConfig({})), { command: 'sticker', args: [] });
   assert.deepEqual(parseCommand('.crop', config), { command: 'sticker', args: [] });
   assert.deepEqual(parseCommand('!crop', readConfig({ DOGGIN_SOUND_COMMAND: 'crop' })), { command: 'sound', args: [] });
+  assert.deepEqual(parseCommand('!presentear', readConfig({ DOGGIN_SOUND_COMMAND: 'presentear' })), { command: 'sound', args: [] });
+  assert.deepEqual(parseCommand('!dar all 7 plus', readConfig({ DOGGIN_GIFT_COMMAND: 'dar' })), { command: 'gift', args: ['all', '7', 'plus'] });
   assert.throws(() => readConfig({ DOGGIN_STICKER_COMMAND: 'som' }), /mais de uma definição/);
 });
 
@@ -29,6 +32,91 @@ test('a data da cota vira à meia-noite de São Paulo', () => {
   const { dayFormat } = readConfig({});
   assert.equal(dayFormat.format(Date.parse('2026-11-27T02:59:59.000Z')), '2026-11-26');
   assert.equal(dayFormat.format(Date.parse('2026-11-27T03:00:00.000Z')), '2026-11-27');
+});
+
+test('presentear aplica o plano em grupo pelo administrador e registra cada mensagem uma vez', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'doggin-gift-test-'));
+  const path = join(directory, 'doggin.sqlite');
+  const chat = '123@g.us';
+  const admin = '5511000000001@s.whatsapp.net';
+  const plus = '5511000000002@s.whatsapp.net';
+  const pro = '5511000000003@s.whatsapp.net';
+  const moderator = '5511000000004@s.whatsapp.net';
+  const outsider = '5511000000005@s.whatsapp.net';
+  const ownNumber = '5511000000099@s.whatsapp.net';
+  const signal = new AbortController().signal;
+  const config = readConfig({ DOGGIN_SEND_INTERVAL_MS: '100', DOGGIN_CHAT_INTERVAL_MS: '100' });
+  const day = 86_400_000;
+  const replies = [];
+  let lookups = 0;
+  let store = new Store(path);
+  const socket = {
+    user: { id: ownNumber },
+    groupMetadata: async jid => {
+      assert.equal(jid, chat);
+      lookups += 1;
+      return { id: chat, participants: [
+        { id: '100@lid', phoneNumber: admin }, { id: '200@lid' }, { id: plus }, { id: pro },
+        { id: moderator, admin: 'admin' }, { id: '700@lid' }, { id: '999@lid' },
+      ] };
+    },
+    signalRepository: { lidMapping: { getPNsForLIDs: async () => [
+      { lid: '200@lid', pn: plus }, { lid: '999@lid', pn: ownNumber },
+    ] } },
+    sendMessage: async (jid, content) => { replies.push([jid, content.text]); },
+  };
+  const receive = (bot, id, participant, text = '!presentear all 7 plus', remoteJid = chat) => bot.receive(socket, {
+    key: { id, participant, remoteJid }, message: { conversation: text },
+  }, signal);
+
+  try {
+    store.setGroupSettings({ mainGroup: '456@g.us', admin: '100@lid' });
+    store.rememberIdentity('100@lid', admin);
+    const priorPlus = store.grantPlan(plus, 'plus', 3);
+    const priorPro = store.grantPlan(pro, 'pro', 14);
+    const bot = new Doggin(config, store);
+
+    await receive(bot, 'moderator', moderator);
+    await receive(bot, 'private', admin, '!presentear all 7 plus', admin);
+    await receive(bot, 'invalid', admin, '!presentear all 1.5 plus');
+    assert.equal(lookups, 0);
+    assert.equal(replies.length, 1);
+    assert.match(replies[0][1], /!presentear all 7 plus/);
+    assert.equal(store.planFor(moderator).name, 'basic');
+
+    await Promise.all([receive(bot, 'gift', admin), receive(bot, 'gift', admin)]);
+    assert.equal(replies.length, 2);
+    assert.deepEqual(replies[1], [chat, 'Presente Doggin Plus de 7 dias aplicado a 4 participantes. 1 já tinha Pro ativo.']);
+    assert.equal(store.planFor(admin).name, 'plus');
+    assert.equal(store.planFor(moderator).name, 'plus');
+    assert.equal(store.planFor('700@lid').name, 'plus');
+    assert.equal(store.planFor(plus).expiresMs, priorPlus + 7 * day);
+    assert.equal(store.planFor(pro).expiresMs, priorPro);
+    assert.equal(store.planFor(outsider).name, 'basic');
+    assert.equal(store.planFor(ownNumber).name, 'basic');
+
+    store.close();
+    store = new Store(path);
+    const restarted = new Doggin(config, store);
+    await receive(restarted, 'gift', admin);
+    assert.equal(replies.length, 2);
+    assert.equal(store.planFor('200@lid').expiresMs, priorPlus + 7 * day);
+
+    const receiveFromOwnAccount = id => restarted.receive(socket, {
+      key: { id, remoteJid: chat, fromMe: true }, message: { conversation: '!presentear ALL 1 PRO' },
+    }, signal);
+    await receiveFromOwnAccount('own-without-permission');
+    assert.equal(replies.length, 2);
+    assert.equal(store.planFor(plus).name, 'plus');
+    store.setGroupSettings({ mainGroup: '456@g.us', admin: ownNumber });
+    await receiveFromOwnAccount('gift-pro');
+    assert.equal(store.planFor(plus).name, 'pro');
+    assert.equal(store.planFor(plus, Date.now() + 2 * day).expiresMs, priorPlus + 7 * day);
+    assert.equal(store.planFor(pro).expiresMs, priorPro + day);
+  } finally {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('o reset restaura as cotas de hoje e preserva o histórico e as reservas em andamento', () => {

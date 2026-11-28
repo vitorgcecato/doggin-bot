@@ -1,6 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 
 const dayMs = 86_400_000;
+export const maxPlanDays = 3650;
+
+export function validPlanDays(days: number) {
+  return Number.isInteger(days) && days >= 1 && days <= maxPlanDays;
+}
 
 export type Plan = 'basic' | 'plus' | 'pro';
 export type PaidPlan = Exclude<Plan, 'basic'>;
@@ -8,6 +13,10 @@ export type PaidPlan = Exclude<Plan, 'basic'>;
 type GroupSettings = { mainGroup: string | null; admin: string | null };
 type GroupAddition = { addedBy: string | null; present: number; disabled: number };
 type GroupAccess = { free?: boolean; mainOnly?: boolean };
+type Account = { user?: string; lid?: string; phone?: string };
+type GroupGift = { id: string; admin: string; bot: Account; members: Account[]; plan: PaidPlan; days: number };
+type GiftResult = { status: 'applied'; granted: number; alreadyPro: number }
+  | { status: 'forbidden' | 'duplicate' | 'unavailable' };
 
 type Delivery = {
   plan: Plan;
@@ -39,6 +48,7 @@ export class Store {
           CREATE TABLE IF NOT EXISTS identities (lid TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE) STRICT;
           CREATE TABLE IF NOT EXISTS plus (user_id TEXT PRIMARY KEY, expires_ms INTEGER NOT NULL) STRICT;
           CREATE TABLE IF NOT EXISTS pro (user_id TEXT PRIMARY KEY, expires_ms INTEGER NOT NULL) STRICT;
+          CREATE TABLE IF NOT EXISTS group_gifts (message_id TEXT PRIMARY KEY) STRICT;
           CREATE TABLE IF NOT EXISTS groups (
             group_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, legacy_until_ms INTEGER NOT NULL DEFAULT 0
           ) STRICT;
@@ -149,18 +159,45 @@ export class Store {
   }
 
   grantPlan(user: string, plan: PaidPlan, days: number, now = Date.now()): number {
-    if (!Number.isInteger(days) || days < 1 || days > 3650) throw new Error('Informe uma validade de 1 a 3650 dias.');
-    return this.#transaction(() => {
-      const current = this.planFor(user, now);
-      const table = plan === 'pro' ? 'pro' : 'plus';
-      const alternate = table === 'pro' ? 'plus' : 'pro';
-      const expires = Math.max(this.#paidUntil(plan, user), now) + days * dayMs;
+    if (!validPlanDays(days)) throw new Error('Informe uma validade de 1 a ' + maxPlanDays + ' dias.');
+    return this.#transaction(() => this.#grantPlan(user, plan, days, now, false));
+  }
+
+  #grantPlan(user: string, plan: PaidPlan, days: number, now: number, keepOtherPlan: boolean): number {
+    const current = this.planFor(user, now);
+    const table = plan === 'pro' ? 'pro' : 'plus';
+    const alternate = plan === 'pro' ? 'plus' : 'pro';
+    const expires = Math.max(this.#paidUntil(plan, user), now) + days * dayMs;
+    if (!keepOtherPlan) {
       this.#db.prepare(`DELETE FROM ${alternate} WHERE user_id IN (?, ?)`).run(user, this.#otherId(user));
-      this.#db.prepare(`INSERT INTO ${table} (user_id, expires_ms) VALUES (?, ?)
-        ON CONFLICT (user_id) DO UPDATE SET expires_ms = excluded.expires_ms`)
-        .run(user, expires);
-      if (current.name !== plan) this.#cancelUserRequests(user);
-      return expires;
+    }
+    this.#db.prepare(`INSERT INTO ${table} (user_id, expires_ms) VALUES (?, ?)
+      ON CONFLICT (user_id) DO UPDATE SET expires_ms = excluded.expires_ms`)
+      .run(user, expires);
+    if (current.name !== plan) this.#cancelUserRequests(user);
+    return expires;
+  }
+
+  giftGroup({ id, admin, bot, members, plan, days }: GroupGift, now = Date.now()): GiftResult {
+    if (!validPlanDays(days)) throw new Error('Informe uma validade de 1 a ' + maxPlanDays + ' dias.');
+    return this.#transaction(() => {
+      if (!this.isAdmin(admin) || !this.canSend(admin)) return { status: 'forbidden' };
+      if (this.#db.prepare('SELECT 1 FROM group_gifts WHERE message_id = ?').get(id)) return { status: 'duplicate' };
+      if (!bot.user) return { status: 'unavailable' };
+      for (const { lid, phone } of [bot, ...members]) {
+        if (lid && phone) this.rememberIdentity(lid, phone);
+      }
+      const canonical = (user: string) => user.endsWith('@lid') ? this.#otherId(user) : user;
+      const recipients = new Set(members.flatMap(({ user }) => user ? [canonical(user)] : []));
+      if (!recipients.delete(canonical(bot.user))) return { status: 'unavailable' };
+
+      let alreadyPro = 0;
+      for (const user of recipients) {
+        if (plan === 'plus' && this.planFor(user, now).name === 'pro') alreadyPro += 1;
+        else this.#grantPlan(user, plan, days, now, true);
+      }
+      this.#db.prepare('INSERT INTO group_gifts VALUES (?)').run(id);
+      return { status: 'applied', granted: recipients.size - alreadyPro, alreadyPro };
     });
   }
 
@@ -264,7 +301,7 @@ export class Store {
     return this.#db.prepare('SELECT 1 FROM group_settings WHERE main_group = ?').get(group) !== undefined;
   }
 
-  #isGroupAdmin(user: string): boolean {
+  isAdmin(user: string): boolean {
     return this.#db.prepare('SELECT 1 FROM group_settings WHERE admin_id IN (?, ?)')
       .get(user, this.#otherId(user)) !== undefined;
   }
@@ -302,11 +339,11 @@ export class Store {
     if (!user) return null;
     const other = this.#otherId(user);
     return { user: other.endsWith('@s.whatsapp.net') ? other : user,
-      role: this.#isGroupAdmin(user) ? 'admin' : this.planFor(user, now).name };
+      role: this.isAdmin(user) ? 'admin' : this.planFor(user, now).name };
   }
 
   #canSponsor(user: string, now: number): boolean {
-    return !this.blockFor(user) && (this.#isGroupAdmin(user) || this.planFor(user, now).name === 'pro');
+    return !this.blockFor(user) && (this.isAdmin(user) || this.planFor(user, now).name === 'pro');
   }
 
   groupIsActive(group: string, now = Date.now(), access: GroupAccess = {}): boolean {
@@ -319,7 +356,7 @@ export class Store {
     const row = this.#legacyGroup(group);
     if (!row || this.blockFor(row.owner_id)) return false;
     const plan = this.planFor(row.owner_id, now);
-    return this.#isGroupAdmin(row.owner_id) || plan.name === 'pro' || (plan.name === 'plus' && now < row.legacy_until_ms);
+    return this.isAdmin(row.owner_id) || plan.name === 'pro' || (plan.name === 'plus' && now < row.legacy_until_ms);
   }
 
   canActivateGroup(group: string, user: string, now = Date.now()): boolean {

@@ -14,6 +14,19 @@ function includesBot(socket: WASocket, participants: GroupParticipant[]) {
   });
 }
 
+export async function groupAccounts(socket: WASocket, chat: string) {
+  const metadata = await socket.groupMetadata(chat);
+  if (metadata.id !== chat) throw new Error('A lista recebida pertence a outro grupo.');
+  const bot = knownAccountIds(socket.user?.id, socket.user?.lid, socket.user?.phoneNumber);
+  const members = metadata.participants.map(({ id, lid, phoneNumber }) => knownAccountIds(id, lid, phoneNumber));
+  const lids = [bot, ...members].flatMap(({ lid, phone }) => lid && !phone ? [lid] : []);
+  const mappings = lids.length ? await socket.signalRepository.lidMapping.getPNsForLIDs(lids) : null;
+  const phones = new Map(mappings?.map(({ lid, pn }) => [lid, pn]));
+  const resolve = (account: ReturnType<typeof knownAccountIds>) => account.lid && !account.phone
+    ? knownAccountIds(account.lid, phones.get(account.lid)) : account;
+  return { bot: resolve(bot), members: members.map(resolve) };
+}
+
 export class Groups {
   #socket?: WASocket;
   #names = new Map<string, string>();

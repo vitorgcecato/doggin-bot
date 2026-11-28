@@ -6,6 +6,7 @@ const defaultCommands = {
   help: 'ajuda',
   plan: 'plano',
   group: 'grupo',
+  gift: 'presentear',
 };
 
 const commandVariables = {
@@ -14,6 +15,7 @@ const commandVariables = {
   help: 'DOGGIN_HELP_COMMAND',
   plan: 'DOGGIN_PLAN_COMMAND',
   group: 'DOGGIN_GROUP_COMMAND',
+  gift: 'DOGGIN_GIFT_COMMAND',
 };
 
 export type Command = keyof typeof defaultCommands;
@@ -50,6 +52,10 @@ export function readConfig(env = process.env) {
     const names = entries(env[variable] ?? defaultCommands[key]).map(name => name.toLocaleLowerCase('pt-BR'));
     if (names.length === 0 || names.some(name => !/^[\p{L}\p{N}_-]{1,24}$/u.test(name))) {
       throw new Error(variable + ' deve ter nomes separados por vírgula.');
+    }
+    if (key === 'gift' && env[variable] === undefined && commands.has(names[0])) {
+      labels[key] = '';
+      continue;
     }
     for (const name of names) {
       if (commands.has(name)) throw new Error('O comando ' + prefix + name + ' tem mais de uma definição.');

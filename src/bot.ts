@@ -2,13 +2,15 @@ import { isJidGroup, isLidUser, isPnUser, jidNormalizedUser } from '@whiskeysock
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import type { Config } from './config.js';
 import { parseCommand } from './config.js';
+import { groupAccounts } from './groups.js';
 import { convertMedia, MediaError } from './media.js';
-import { findMedia, loadMedia, mediaReactionKey, messageText, senderIds, transportStatus } from './messages.js';
+import { accountIds, findMedia, loadMedia, mediaReactionKey, messageText, senderIds, transportStatus } from './messages.js';
 import type { Activity, Metrics } from './metrics.js';
 import { Outbox } from './outbox.js';
 import { Queue } from './queue.js';
 import { prepareReply } from './replies.js';
 import type { Plan, Store } from './store.js';
+import { maxPlanDays, validPlanDays } from './store.js';
 
 type Media = NonNullable<ReturnType<typeof findMedia>>;
 type ConversionRequest = Pick<Parameters<typeof convertMedia>[1], 'mode' | 'preferQuality'>;
@@ -68,7 +70,7 @@ export class Doggin {
       const ownIds = [socket.user?.id, socket.user?.lid, socket.user?.phoneNumber].map(jidNormalizedUser).filter(Boolean);
       const chatIds = [chat, incoming.key.remoteJidAlt ?? undefined].map(jidNormalizedUser);
       if (group || !fromMe || !chatIds.some(jid => ownIds.includes(jid))) return;
-    } else if (fromMe) return;
+    } else if (fromMe && (!group || parsed?.command !== 'gift')) return;
 
     if (this.#receiving.size >= this.config.queueSize + this.config.workers + this.config.textQueueSize) {
       this.#requests.saturated += 1;
@@ -89,7 +91,9 @@ export class Doggin {
   async #handle(socket: WASocket, incoming: WAMessage, request: CommandRequest, signal: AbortSignal) {
     const { chat, id, group, parsed, automaticMedia } = request;
     const access = { free: this.config.freeGroups.has(chat), mainOnly: Boolean(automaticMedia) };
-    const { user, lid, phone } = await senderIds(socket, incoming, group);
+    const { user, lid, phone } = incoming.key.fromMe && parsed.command === 'gift'
+      ? await accountIds(socket, socket.user?.id, socket.user?.lid, socket.user?.phoneNumber)
+      : await senderIds(socket, incoming, group);
     if (!user || signal.aborted) return;
     if (lid && phone) this.store.rememberIdentity(lid, phone);
     if (!this.store.canSend(user)) return;
@@ -97,9 +101,10 @@ export class Doggin {
     const { command, args } = parsed;
     const testing = this.config.mode === 'test';
     const now = Date.now();
-    const canUseChat = (at = Date.now()) => testing || (group
-      ? this.store.groupIsActive(chat, at, access)
-      : this.store.planFor(user, at).name !== 'basic');
+    const canUseChat = (at = Date.now()) => {
+      if (command === 'gift') return group && this.store.isAdmin(user);
+      return testing || (group ? this.store.groupIsActive(chat, at, access) : this.store.planFor(user, at).name !== 'basic');
+    };
     if (!canUseChat(now)) {
       const activating = group && command === 'group' && args.length === 1 && args[0] === 'ativar';
       if (!activating || !this.store.canActivateGroup(chat, user, now)) return;
@@ -135,7 +140,7 @@ export class Doggin {
       const crop = this.config.prefix + 'crop';
       const sticker = labels.sticker !== crop && this.config.commands.get('crop') === 'sticker'
         ? labels.sticker + ' ou ' + crop : labels.sticker;
-      await reply([
+      const help = [
         '*Doggin* 🐾',
         this.store.isMainGroup(chat) ? 'O Doggin responde automaticamente às mídias enviadas aqui.'
           : 'Envie uma mídia com o comando na legenda ou responda a uma mídia.',
@@ -143,7 +148,9 @@ export class Doggin {
         labels.sound + ' · Figurinha com áudio para vídeos curtos e MP4 para vídeos longos',
         labels.sound + ' video · MP4 com enquadramento original e áudio',
         labels.plan + ' · Seu plano e sua cota',
-      ].join('\n'));
+      ];
+      if (labels.gift && group && this.store.isAdmin(user)) help.push(labels.gift + ' all 7 plus · Presenteia os participantes do grupo');
+      await reply(help.join('\n'));
       return;
     }
     if (command === 'plan') {
@@ -165,6 +172,10 @@ export class Doggin {
     }
     if (command === 'group') {
       await this.#groupCommand(group, chat, user, args, reply);
+      return;
+    }
+    if (command === 'gift') {
+      await this.#giftCommand(socket, chat, user, activity.id, args, reply, signal);
       return;
     }
 
@@ -231,6 +242,42 @@ export class Doggin {
       }[enqueued]);
     } else {
       this.#requests.accepted += 1;
+    }
+  }
+
+  async #giftCommand(socket: WASocket, chat: string, admin: string, id: string, args: string[],
+    reply: (text: string) => Promise<boolean>, signal: AbortSignal) {
+    const [target, duration, plan] = args;
+    const days = Number(duration);
+    if (args.length !== 3 || target !== 'all' || !/^\d+$/.test(duration) || !validPlanDays(days)
+      || (plan !== 'plus' && plan !== 'pro')) {
+      await reply('Use ' + this.config.labels.gift + ' all 7 plus no grupo. Escolha plus ou pro e de 1 a ' + maxPlanDays + ' dias.');
+      return;
+    }
+
+    const roster = await groupAccounts(socket, chat).catch(() => undefined);
+    if (signal.aborted) return;
+    if (!roster) {
+      await reply('Falha ao consultar a lista de participantes. Tente o comando de novo.');
+      return;
+    }
+
+    let result: ReturnType<Store['giftGroup']>;
+    try {
+      result = this.store.giftGroup({ id, admin, plan, days, ...roster });
+    } catch {
+      await reply('Falha ao aplicar o presente. Tente o comando de novo.');
+      return;
+    }
+    if (result.status === 'unavailable') {
+      await reply('A lista do grupo está indisponível. Tente o comando de novo.');
+    }
+    if (result.status === 'applied') {
+      const label = plan === 'plus' ? 'Plus' : 'Pro';
+      const period = days + (days === 1 ? ' dia' : ' dias');
+      const recipients = result.granted + (result.granted === 1 ? ' participante' : ' participantes');
+      const skipped = result.alreadyPro ? ' ' + result.alreadyPro + (result.alreadyPro === 1 ? ' já tinha Pro ativo.' : ' já tinham Pro ativo.') : '';
+      await reply('Presente Doggin ' + label + ' de ' + period + ' aplicado a ' + recipients + '.' + skipped);
     }
   }
 

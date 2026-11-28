@@ -48,6 +48,7 @@ Escaneie o QR e use a conversa consigo mesmo. Nesse teste a sessão e o SQLite f
 | `!grupo id` | Mostra o ID do grupo habilitado |
 | `!grupo ativar` | Reativa o bot pela conta autorizada que o adicionou |
 | `!grupo desativar` | Desativa o bot pela conta que liberou o grupo |
+| `!presentear all 7 plus` | Dá sete dias de Plus aos participantes do grupo pelo número de administrador |
 
 Altere os nomes e o prefixo no `.env`, depois reinicie o bot. O primeiro nome é usado nas respostas de ajuda. Os outros nomes funcionam como aliases.
 
@@ -71,9 +72,11 @@ O bot usa `data/doggin.sqlite` no volume `doggin-data` do Latitude. Esse banco g
 
 Na seção **Grupos** do painel, escolha o grupo principal e informe o seu número de administrador. Fotos, GIFs e vídeos enviados ao grupo principal recebem uma resposta automática. Cada participante usa a própria cota. Os grupos definidos em `DOGGIN_FREE_GROUPS` também aceitam os comandos. O comando `!grupo id` mostra o ID em um grupo liberado.
 
+O número de administrador cadastrado no painel pode usar `!presentear all 7 plus` dentro de um grupo para presentear os participantes atuais. Escolha de 1 a 3650 dias e `plus` ou `pro`. Quem já tem o plano recebe os dias a partir do vencimento. Num presente Plus, o resumo informa quantas contas já têm Pro. Um presente Pro dura o prazo indicado e o Plus anterior volta a valer se ainda estiver ativo quando o Pro vencer. O bot confirma a quantidade no grupo.
+
 As figurinhas usam recorte central para preencher o quadrado de 512 por 512. No grupo principal, vídeos com áudio de até 10 segundos viram figurinhas com o som até o último quadro. Vídeos com áudio mais longos voltam em MP4 para preservar a definição e a taxa de quadros. Use `!fig` ou `!crop` para pedir uma figurinha sonora de um vídeo longo. O limite de 500 KB pode reduzir os quadros e os detalhes nesse formato. Use `DOGGIN_SOUND_MAX_SECONDS` para configurar a duração máxima entre 1 e 120 segundos. Vídeos sem faixa de áudio e GIFs geram figurinhas animadas.
 
-O Doggin fica em silêncio no privado do Básico e em grupos sem acesso, inclusive para comandos de ajuda e consulta de plano. Ao ser adicionado a outro grupo, ele registra quem o adicionou e verifica se é o administrador ou se tem Pro ativo. A permissão é conferida antes do envio. Números bloqueados ficam sem resposta no privado e nos grupos.
+Os comandos de mídia, ajuda e consulta de plano funcionam nos grupos liberados e na conversa privada para Plus e Pro. Ao ser adicionado a outro grupo, o Doggin registra quem o adicionou e verifica se é o administrador ou se tem Pro ativo. A permissão é conferida antes do envio. Números bloqueados ficam sem resposta no privado e nos grupos.
 
 A primeira abertura do SQLite aplica a migração. Os grupos ativados pelo Plus antigo mantêm o acesso até a validade registrada na migração. A identificação de quem adicionou o bot começa com os eventos de entrada. Grupos anteriores sem registro aparecem na lista para que o administrador possa escolher o principal.
 
