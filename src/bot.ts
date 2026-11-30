@@ -51,6 +51,13 @@ export class Doggin {
     else if (this.#operation.signal.aborted) this.#operation = new AbortController();
   }
 
+  sendWhadis(chat: string, isImage: boolean, signal: AbortSignal, deliver: () => Promise<void>) {
+    return this.#outbox.send(chat, isImage ? 'media' : 'text', signal, async () => {
+      if (!this.store.canSend(chat)) return false;
+      await this.#send(deliver);
+    });
+  }
+
   async idle() {
     await Promise.allSettled(this.#receiving);
     await this.#queue.idle();

@@ -2,6 +2,9 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { lstat, unlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import type { WASocket } from '@whiskeysockets/baileys';
+import { Whadis } from './whadis.js';
 import type { Config } from './config.js';
 import type { Doggin } from './bot.js';
 import type { Groups } from './groups.js';
@@ -49,6 +52,7 @@ export class Control {
   #connection: Connection = 'connecting';
   #qr?: { rows: string[]; expiresAt: number };
   #retry?: () => void;
+  readonly #whadis?: Whadis;
   readonly #server = createServer({ requestTimeout: 5000 }, (req, res) => {
     void this.#handle(req, res).catch(() => send(res, 500, { error: 'operation_failed' }));
   });
@@ -56,7 +60,12 @@ export class Control {
   constructor(
     private readonly config: Config, private readonly store: Store, private readonly bot: Doggin,
     private readonly groups: Groups,
-  ) {}
+  ) {
+    const destination = config.whadisDestination;
+    if (destination && /^[1-9]\d{7,14}$/.test(destination)) {
+      this.#whadis = new Whadis(destination, bot, () => store.isPaused());
+    }
+  }
 
   async start(path: string) {
     const previous = await lstat(path).catch((error: NodeJS.ErrnoException) => {
@@ -74,11 +83,18 @@ export class Control {
         resolve();
       });
     });
+    try {
+      await this.#whadis?.start(join(dirname(path), 'whadis'));
+    } catch {
+      await this.#whadis?.close();
+      console.error('Não consegui iniciar o socket de envio do WHADIS.');
+    }
   }
 
-  setConnection(connection: Connection) {
+  setConnection(connection: Connection, socket?: WASocket, signal?: AbortSignal) {
     this.#connection = connection;
     this.#qr = undefined;
+    this.#whadis?.setConnection(socket && signal ? { socket, signal } : undefined);
   }
 
   setQr(value: string) {
@@ -206,6 +222,7 @@ export class Control {
   }
 
   async close() {
+    await this.#whadis?.close();
     if (this.#server.listening) await new Promise<void>(resolve => this.#server.close(() => resolve()));
   }
 }

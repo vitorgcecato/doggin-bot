@@ -56,7 +56,7 @@ async function runConnection(
     if (update.connection === 'open') {
       connectedAt = performance.now();
       groups?.connect(socket);
-      control?.setConnection('connected');
+      control?.setConnection('connected', socket, active.signal);
       trace('Doggin conectado.');
     }
     if (update.connection === 'close') {
