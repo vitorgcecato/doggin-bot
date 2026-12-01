@@ -3,7 +3,9 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import makeWASocket, {
   Browsers,
+  DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -171,6 +173,8 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
     const auth = await useMultiFileAuthState(session);
     const logger = pino({ level: 'silent' });
     let failures = 0;
+    let version = DEFAULT_CONNECTION_CONFIG.version;
+    let checkedWebVersion = false;
     if (config.mode === 'test') {
       console.log('Modo de teste. Use ' + config.labels.sticker + ' ou ' + config.labels.sound + ' na conversa com você mesmo.');
     }
@@ -179,6 +183,7 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
       const socket = makeWASocket({
         auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, logger) },
         browser: Browsers.ubuntu('Chrome'),
+        version,
         logger,
         markOnlineOnConnect: false,
         syncFullHistory: false,
@@ -211,13 +216,25 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
         console.error('O tempo do QR acabou. Reinicie o Doggin quando estiver pronto para vincular.');
         break;
       }
+      if (stable) checkedWebVersion = false;
+      if (code === 405 && !checkedWebVersion) {
+        checkedWebVersion = true;
+        const signal = AbortSignal.any([stop, AbortSignal.timeout(8_000)]);
+        const web = await fetchLatestWaWebVersion({ signal });
+        if (stop.aborted) break;
+        if (web.isLatest && web.version.join('.') !== version.join('.')) {
+          version = web.version;
+          console.log('O WhatsApp retornou 405. Tentando com a versão Web ' + version.join('.') + '.');
+          continue;
+        }
+      }
       failures = stable ? 1 : failures + 1;
       if (failures >= maxConnectionFailures) {
         console.error('O Doggin interrompeu as tentativas. Confira a conexão e o vínculo no WhatsApp antes de reiniciar.');
         break;
       }
       const wait = code === DisconnectReason.restartRequired && failures === 1 ? 500 : 1000 * 2 ** (failures - 1);
-      console.log('Reconectando em ' + wait / 1000 + ' s.');
+      console.log('WhatsApp desconectado (' + (code ?? 'sem código') + '). Reconectando em ' + wait / 1000 + ' s.');
       try {
         await delay(wait, undefined, { signal: stop });
       } catch (error) {
