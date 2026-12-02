@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -175,6 +176,7 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
     let failures = 0;
     let version = DEFAULT_CONNECTION_CONFIG.version;
     let checkedWebVersion = false;
+    let retriedBadSession = false;
     if (config.mode === 'test') {
       console.log('Modo de teste. Use ' + config.labels.sticker + ' ou ' + config.labels.sound + ' na conversa com você mesmo.');
     }
@@ -194,14 +196,21 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
       });
       const { code, showedQr, stable } = await runConnection(socket, bot, auth.saveCreds, stop, console.log, control, groups);
       if (stop.aborted) break;
-      if (code === 'restricted') {
-        store.setPaused(true);
-        console.error('O WhatsApp sinalizou uma restrição na conta. O Doggin encerrou os envios.');
-        break;
+      if (stable) {
+        checkedWebVersion = false;
+        retriedBadSession = false;
       }
-      if (code !== undefined && terminalReasons.has(code)) {
-        if (code === DisconnectReason.forbidden || code === 429) store.setPaused(true);
-        console.error('O WhatsApp encerrou a sessão (' + code + '). Confira os aparelhos vinculados e reinicie o Doggin.');
+      const retryBadSession = Boolean(control) && code === DisconnectReason.badSession && !retriedBadSession;
+      if (retryBadSession) retriedBadSession = true;
+      const terminal = typeof code === 'number' && terminalReasons.has(code) && !retryBadSession;
+      if (code === 'restricted' || terminal) {
+        if (code === 'restricted' || code === DisconnectReason.forbidden || code === 429) {
+          store.setPaused(true);
+        }
+        console.error(code === 'restricted'
+          ? 'O WhatsApp sinalizou uma restrição na conta. O Doggin encerrou os envios.'
+          : 'O WhatsApp encerrou a sessão (' + code + '). Confira os aparelhos vinculados e reinicie o Doggin.');
+        if (control && !stop.aborted) await once(stop, 'abort');
         break;
       }
       if (showedQr && code === DisconnectReason.timedOut) {
@@ -216,7 +225,6 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
         console.error('O tempo do QR acabou. Reinicie o Doggin quando estiver pronto para vincular.');
         break;
       }
-      if (stable) checkedWebVersion = false;
       if (code === 405 && !checkedWebVersion) {
         checkedWebVersion = true;
         const signal = AbortSignal.any([stop, AbortSignal.timeout(8_000)]);
@@ -228,12 +236,20 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
           continue;
         }
       }
-      failures = stable ? 1 : failures + 1;
-      if (failures >= maxConnectionFailures) {
-        console.error('O Doggin interrompeu as tentativas. Confira a conexão e o vínculo no WhatsApp antes de reiniciar.');
-        break;
+      failures = stable ? 1 : Math.min(failures + 1, maxConnectionFailures);
+      let wait = 1000 * 2 ** (failures - 1);
+      if (failures === maxConnectionFailures) {
+        if (!control) {
+          console.error('O Doggin interrompeu as tentativas. Confira a conexão e o vínculo no WhatsApp antes de reiniciar.');
+          break;
+        }
+        checkedWebVersion = false;
+        wait = 60_000;
+      } else if (retryBadSession) {
+        wait = 5_000;
+      } else if (code === DisconnectReason.restartRequired && failures === 1) {
+        wait = 500;
       }
-      const wait = code === DisconnectReason.restartRequired && failures === 1 ? 500 : 1000 * 2 ** (failures - 1);
       console.log('WhatsApp desconectado (' + (code ?? 'sem código') + '). Reconectando em ' + wait / 1000 + ' s.');
       try {
         await delay(wait, undefined, { signal: stop });

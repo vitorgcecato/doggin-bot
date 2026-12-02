@@ -1,5 +1,6 @@
 services:
   bot:
+    restart: unless-stopped
     environment:
       DOGGIN_MODE: production
       DOGGIN_METRICS_DB: /app/metrics/usage.sqlite
