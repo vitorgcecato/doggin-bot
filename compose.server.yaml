@@ -16,6 +16,7 @@ services:
     environment:
       DOGGIN_METRICS_DB: /app/metrics/usage.sqlite
       DOGGIN_ADMIN_TOKEN_FILE: /app/state/admin-token
+      WHADIS_QUEUE_SOCKET: /app/control/whadis-queue/queue.sock
       DOGGIN_CONTROL_SOCKET: /app/control/bot.sock
       DOGGIN_HTTP_HOST: 0.0.0.0
       DOGGIN_HTTP_PORT: "8787"
