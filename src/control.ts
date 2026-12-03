@@ -19,7 +19,7 @@ const require = createRequire(import.meta.url);
 const QRCode = require('qrcode-terminal/vendor/QRCode') as new (version: number, correction: number) => QrSource;
 const { L } = require('qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel') as { L: number };
 const qrLifetimeMs = 30_000;
-type Connection = 'connecting' | 'pairing' | 'expired' | 'connected' | 'disconnected';
+type Connection = 'connecting' | 'pairing' | 'expired' | 'relink' | 'connected' | 'disconnected' | 'restricted';
 
 function send(res: ServerResponse, code: number, payload: unknown) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -112,8 +112,8 @@ export class Control {
     }
   }
 
-  waitForPairing(stop: AbortSignal) {
-    this.setConnection('expired');
+  waitForPairing(stop: AbortSignal, state: 'expired' | 'relink' = 'expired') {
+    this.setConnection(state);
     if (stop.aborted) return Promise.resolve(false);
     return new Promise<boolean>(resolve => {
       const onStop = () => finish(false);
@@ -132,6 +132,7 @@ export class Control {
       const qr = this.#qr;
       return send(res, 200, {
         connection: this.#connection,
+        canPair: Boolean(this.#retry),
         qr: qr && qr.expiresAt > Date.now() ? qr : null,
         ...this.bot.status(),
       });
@@ -141,10 +142,11 @@ export class Control {
     if (!body) return send(res, 400, { error: 'invalid_request' });
     const action = body.action;
     if (action === 'pair') {
-      if (!this.#retry || this.store.isPaused()) return send(res, 409, { error: 'pairing_unavailable' });
+      if (!this.#retry) return send(res, 409, { error: 'pairing_unavailable' });
+      if (this.#connection === 'relink' && body.confirm !== true) return send(res, 400, { error: 'invalid_request' });
       this.setConnection('connecting');
       this.#retry();
-      return send(res, 200, { ok: true });
+      return send(res, 200, { ok: true, connection: 'connecting', canPair: false });
     }
     if (action === 'pause' || action === 'resume') {
       if (action === 'resume' && this.#connection !== 'connected') {

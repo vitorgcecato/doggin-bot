@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import makeWASocket, {
@@ -171,7 +171,7 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
     store.recover();
     if (control && config.controlSocket) await control.start(config.controlSocket);
     activity?.prune();
-    const auth = await useMultiFileAuthState(session);
+    let auth = await useMultiFileAuthState(session);
     const logger = pino({ level: 'silent' });
     let failures = 0;
     let version = DEFAULT_CONNECTION_CONFIG.version;
@@ -203,9 +203,25 @@ async function startBot(config: ReturnType<typeof readConfig>, session: string, 
       const retryBadSession = Boolean(control) && code === DisconnectReason.badSession && !retriedBadSession;
       if (retryBadSession) retriedBadSession = true;
       const terminal = typeof code === 'number' && terminalReasons.has(code) && !retryBadSession;
+      if (control && terminal && (code === DisconnectReason.loggedOut || code === DisconnectReason.badSession)) {
+        console.log('O vínculo do WhatsApp foi encerrado. Use Reconectar WhatsApp no painel local.');
+        if (!(await control.waitForPairing(stop, 'relink')) || stop.aborted) break;
+        try {
+          await rm(session, { recursive: true, force: true });
+          auth = await useMultiFileAuthState(session);
+        } catch {
+          console.error('Não consegui preparar os arquivos para vincular o WhatsApp novamente.');
+          continue;
+        }
+        failures = 0;
+        checkedWebVersion = false;
+        retriedBadSession = false;
+        continue;
+      }
       if (code === 'restricted' || terminal) {
         if (code === 'restricted' || code === DisconnectReason.forbidden || code === 429) {
           store.setPaused(true);
+          control?.setConnection('restricted');
         }
         console.error(code === 'restricted'
           ? 'O WhatsApp sinalizou uma restrição na conta. O Doggin encerrou os envios.'

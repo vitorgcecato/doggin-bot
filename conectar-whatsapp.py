@@ -115,11 +115,11 @@ def wait_for_api():
 
 
 def show_panel(compose, open_browser):
-    token_command = compose + ["exec", "api", "node", "server.mjs", "--show-admin-token"]
+    setup_command = compose + ["exec", "-T", "api", "node", "server.mjs", "--password-setup-link"]
     format_command = subprocess.list2cmdline if os.name == "nt" else shlex.join
     print("Painel do Doggin: " + PANEL_URL, flush=True)
-    print("Para consultar a chave do painel, execute em outro terminal na mesma pasta:", flush=True)
-    print(format_command(token_command), flush=True)
+    print("Para definir a senha, execute este comando na mesma pasta e abra o link de uso único no navegador.", flush=True)
+    print(format_command(setup_command), flush=True)
     desktop = os.name == "nt" or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
     if open_browser and desktop:
         try:
